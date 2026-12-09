@@ -1,6 +1,22 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import {
+  ArrowLeftRight,
+  Play,
+  PauseCircle,
+  CheckCircle2,
+  ShieldCheck,
+  Lock,
+  MoreHorizontal,
+  Trash2,
+  Printer,
+  CopyPlus,
+  MapPin,
+  User,
+  Calendar,
+  Tag,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import type { Module, Row, Value } from '../types/domain';
 import { byKey } from '../lib/modules';
@@ -13,27 +29,34 @@ import {
   EmptyState,
   StatusBadge,
   ConfirmDialog,
+  Modal,
 } from '../components/ui';
 import { RecordForm } from '../components/RecordForm';
 import { QRLabel } from '../components/QRLabel';
 import { Attachments } from '../components/Attachments';
+import { PrintDocumentModal } from '../components/PrintDocuments';
+import { PMChecklist } from '../components/PMChecklist';
+import { EmployeeClearance } from '../components/EmployeeClearance';
+import { ItQuickTools } from '../components/ItQuickTools';
 import { useAuth } from '../app/auth';
 import { can, friendlyError } from '../lib/permissions';
 import { depreciation, sla } from '../lib/validation';
 import { money } from '../lib/theme';
 import Records from './Records';
 import AccessEditor from './AccessEditor';
+import { displayValue, fieldLabel, formatDate, t as thaiTab } from '../lib/locale';
+
 const related: Record<string, { label: string; key: string; fk: string }[]> = {
   assets: [
-    { label: 'Assignment', key: 'asset_assignments', fk: 'asset_id' },
-    { label: 'Movement History', key: 'asset_movements', fk: 'asset_id' },
-    { label: 'Maintenance', key: 'work_orders', fk: 'asset_id' },
-    { label: 'Requests', key: 'maintenance_requests', fk: 'asset_id' },
-    { label: 'PM Plans', key: 'pm_plans', fk: 'asset_id' },
-    { label: 'Software', key: 'software_installations', fk: 'asset_id' },
-    { label: 'Warranty', key: 'warranties', fk: 'asset_id' },
-    { label: 'Purchase', key: 'purchase_records', fk: 'asset_id' },
-    { label: 'Depreciation', key: 'depreciation_records', fk: 'asset_id' },
+    { label: 'การมอบหมาย', key: 'asset_assignments', fk: 'asset_id' },
+    { label: 'ประวัติการเคลื่อนย้าย', key: 'asset_movements', fk: 'asset_id' },
+    { label: 'งานซ่อมบำรุง', key: 'work_orders', fk: 'asset_id' },
+    { label: 'รายการแจ้งซ่อม', key: 'maintenance_requests', fk: 'asset_id' },
+    { label: 'แผนบำรุงรักษา', key: 'pm_plans', fk: 'asset_id' },
+    { label: 'ซอฟต์แวร์', key: 'software_installations', fk: 'asset_id' },
+    { label: 'การรับประกัน', key: 'warranties', fk: 'asset_id' },
+    { label: 'ข้อมูลการจัดซื้อ', key: 'purchase_records', fk: 'asset_id' },
+    { label: 'ค่าเสื่อมราคา', key: 'depreciation_records', fk: 'asset_id' },
   ],
   vendors: ['assets', 'contracts', 'purchase_records', 'work_orders', 'warranties'].map((key) => ({
     label: byKey[key].title,
@@ -41,13 +64,124 @@ const related: Record<string, { label: string; key: string; fk: string }[]> = {
     fk: 'vendor_id',
   })),
   software: [
-    { label: 'Installations', key: 'software_installations', fk: 'software_id' },
-    { label: 'Licenses', key: 'software_licenses', fk: 'software_id' },
+    { label: 'การติดตั้ง', key: 'software_installations', fk: 'software_id' },
+    { label: 'สิทธิ์ใช้งานซอฟต์แวร์', key: 'software_licenses', fk: 'software_id' },
   ],
-  software_licenses: [{ label: 'Allocations', key: 'license_allocations', fk: 'license_id' }],
-  work_orders: [{ label: 'Parts used', key: 'inventory_transactions', fk: 'work_order_id' }],
-  spare_parts: [{ label: 'Transactions', key: 'inventory_transactions', fk: 'part_id' }],
+  software_licenses: [{ label: 'การจัดสรร', key: 'license_allocations', fk: 'license_id' }],
+  work_orders: [{ label: 'อะไหล่ที่ใช้', key: 'inventory_transactions', fk: 'work_order_id' }],
+  spare_parts: [{ label: 'รายการเคลื่อนไหว', key: 'inventory_transactions', fk: 'part_id' }],
 };
+
+function parseJsonValue(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+const ignoredDiffKeys = new Set(['updated_at', 'updated_by', 'created_at', 'created_by', 'id']);
+
+function AuditDiff({ item, module }: { item: Row; module: Module }) {
+  const before = parseJsonValue(item.old_value);
+  const after = parseJsonValue(item.new_value);
+  const keys = [...new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})])].filter(
+    (k) => !ignoredDiffKeys.has(k),
+  );
+  const changes = keys.filter((k) => {
+    const a = before?.[k] ?? null;
+    const b = after?.[k] ?? null;
+    return JSON.stringify(a) !== JSON.stringify(b);
+  });
+
+  if (!changes.length) {
+    return <p className="muted">ไม่มีรายละเอียดการเปลี่ยนแปลงฟิลด์</p>;
+  }
+
+  return (
+    <div className="audit-diff">
+      <table>
+        <thead>
+          <tr>
+            <th>ฟิลด์</th>
+            <th>ค่าเดิม</th>
+            <th>ค่าใหม่</th>
+          </tr>
+        </thead>
+        <tbody>
+          {changes.map((k) => (
+            <tr key={k}>
+              <td>
+                <strong>{fieldLabel(k, module.fields)}</strong>
+              </td>
+              <td className="diff-old">{displayValue(k, before?.[k], module.key)}</td>
+              <td className="diff-new">{displayValue(k, after?.[k], module.key)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+const assetGroups = [
+  {
+    title: 'ข้อมูลหลักของทรัพย์สิน',
+    test: (k: string) =>
+      [
+        'code',
+        'name',
+        'category_id',
+        'subcategory_id',
+        'brand_id',
+        'model_id',
+        'serial_number',
+        'manufacturer_id',
+        'description',
+        'asset_tag',
+        'barcode',
+        'status',
+        'notes',
+      ].includes(k),
+  },
+  {
+    title: 'ที่ตั้งและผู้รับผิดชอบ',
+    test: (k: string) =>
+      /company|site|building|floor|location|department|employee|custodian/.test(k),
+  },
+  {
+    title: 'การจัดซื้อและการรับประกัน',
+    test: (k: string) => /purchase|po_number|invoice|vendor|supplier|acquisition|warranty/.test(k),
+  },
+  {
+    title: 'ข้อมูลเฉพาะอุปกรณ์ไอที',
+    test: (k: string) =>
+      [
+        'it_type',
+        'hostname',
+        'ip_address',
+        'mac_address',
+        'operating_system',
+        'os_version',
+        'cpu',
+        'ram',
+        'storage',
+        'gpu',
+        'domain',
+        'antivirus',
+        'remote_support_id',
+      ].includes(k),
+  },
+];
+
 export default function Detail({
   module,
   initialEdit = false,
@@ -56,13 +190,66 @@ export default function Detail({
   initialEdit?: boolean;
 }) {
   const { id } = useParams();
-  const qc = useQueryClient(),
-    { grants } = useAuth();
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const { grants } = useAuth();
   const [approve, setApprove] = useState(false);
-  const [tab, setTab] = useState('Overview'),
-    [form, setForm] = useState<Module | null>(initialEdit ? module : null),
-    [busy, setBusy] = useState(false),
-    [pending, setPending] = useState<Record<string, Value | undefined> | null>(null);
+  const [rejectOpen, setRejectOpen] = useState(false);
+  const [rejectReason, setRejectReason] = useState('');
+  const [woAction, setWoAction] = useState<'verify' | 'close' | null>(null);
+  const [woNotes, setWoNotes] = useState('');
+  const [completeOpen, setCompleteOpen] = useState(false);
+  const [repairDetails, setRepairDetails] = useState('');
+  const [rootCause, setRootCause] = useState('');
+  const [correctiveAction, setCorrectiveAction] = useState('');
+  const [laborHours, setLaborHours] = useState('');
+  const [downtimeHours, setDowntimeHours] = useState('');
+  const [repairCost, setRepairCost] = useState('');
+  const [laborCost, setLaborCost] = useState('');
+  const [showEmpty, setShowEmpty] = useState(false);
+  const [printDoc, setPrintDoc] = useState<'handover' | 'work_order' | null>(null);
+  const [tab, setTab] = useState('Overview');
+  const [form, setForm] = useState<Module | null>(null);
+  const [duplicating, setDuplicating] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<Record<string, Value | undefined> | null>(null);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(event.target as Node)) {
+        setMoreOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMoreOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [moreOpen]);
+
+  // Reset transient UI state whenever navigating between records of the same module.
+  useEffect(() => {
+    setTab('Overview');
+    setForm(null);
+    setDuplicating(false);
+    setMoreOpen(false);
+    setApprove(false);
+    setRejectOpen(false);
+    setRejectReason('');
+    setWoAction(null);
+    setWoNotes('');
+    setCompleteOpen(false);
+    setPending(null);
+    setPrintDoc(null);
+  }, [id, module.key]);
+
   const query = useQuery({
     queryKey: ['record', module.key, id],
     queryFn: () => get(module.key, id!),
@@ -76,10 +263,35 @@ export default function Detail({
       list('audit_logs', { filters: { module: module.key, entity_id: id! }, size: 100 }),
     enabled: tab === 'Audit History' && can(grants, 'audit_logs', 'view'),
   });
-  if (!can(grants, module.key, 'view')) return <EmptyState text="Access restricted" />;
+
+  // Safely open edit dialog for /<module>/:id/edit only when user has permission and record isn't locked.
+  useEffect(() => {
+    if (!initialEdit || !row) return;
+    const disposed =
+      module.key === 'assets' && ['disposed', 'retired'].includes(String(row.status));
+    const locked =
+      module.key === 'work_orders' && ['Closed', 'Cancelled'].includes(String(row.status));
+    if (!module.immutable && !disposed && !locked && can(grants, module.key, 'update')) {
+      setForm(module);
+    }
+  }, [initialEdit, row, module, grants]);
+
+  if (!can(grants, module.key, 'view')) return <EmptyState text="ไม่มีสิทธิ์เข้าถึง" />;
   if (query.isLoading) return <LoadingSkeleton />;
-  if (query.isError) return <ErrorState />;
-  if (!row) return <EmptyState text="Record not found or access restricted." />;
+  if (query.isError) return <ErrorState retry={() => void query.refetch()} />;
+  if (!row) return <EmptyState text="ไม่พบรายการหรือคุณไม่มีสิทธิ์เข้าถึง" />;
+
+  const isDisposedAsset =
+    module.key === 'assets' && ['disposed', 'retired'].includes(String(row.status));
+  const isClosedRequest =
+    module.key === 'maintenance_requests' &&
+    ['Closed', 'Cancelled', 'Resolved'].includes(String(row.status));
+  const isFinishedWO =
+    module.key === 'work_orders' &&
+    ['Completed', 'Verified', 'Closed', 'Cancelled'].includes(String(row.status));
+  const isLockedWO =
+    module.key === 'work_orders' && ['Closed', 'Cancelled'].includes(String(row.status));
+
   const links = (related[module.key] ?? []).filter((r) => can(grants, r.key, 'view'));
   const tabs = [
     'Overview',
@@ -91,107 +303,455 @@ export default function Detail({
     ...(can(grants, 'audit_logs', 'view') ? ['Audit History'] : []),
   ];
   const rel = links.find((r) => r.label === tab);
+
   async function commit(values: Record<string, Value | undefined>) {
     if (!form) return;
     setBusy(true);
     try {
-      await save(form.key, values, form.key === module.key ? id : undefined);
+      const created = await save(
+        form.key,
+        values,
+        form.key === module.key && !duplicating ? id : undefined,
+      );
       void qc.invalidateQueries();
+      const wasDuplicate = duplicating;
       setForm(null);
+      setDuplicating(false);
       setPending(null);
-      toast.success('Record saved');
+      toast.success(wasDuplicate ? 'คัดลอกสร้างทรัพย์สินใหม่แล้ว' : 'บันทึกข้อมูลแล้ว');
+      if (wasDuplicate && created?.id) {
+        navigate(`${module.path}/${created.id}`);
+      } else if (initialEdit) {
+        navigate(`${module.path}/${id}`, { replace: true });
+      }
     } catch (e) {
       toast.error(friendlyError(e));
     } finally {
       setBusy(false);
     }
   }
+
+  async function quickWorkOrderUpdate(patch: Record<string, Value | undefined>, message: string) {
+    setBusy(true);
+    try {
+      await save('work_orders', patch, row!.id);
+      void qc.invalidateQueries();
+      setCompleteOpen(false);
+      toast.success(message);
+    } catch (e) {
+      toast.error(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const title = displayValue('name', row.name ?? row.code ?? module.singular, module.key);
+
+  const renderFieldsList = (fieldsList: Module['fields']) => (
+    <dl className="definition-grid">
+      {fieldsList.map((f) => (
+        <div key={f.key}>
+          <dt>{f.label}</dt>
+          <dd>
+            {labels[f.key]?.[String(row[f.key])] ?? displayValue(f.key, row[f.key], module.key)}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+
   return (
     <>
       <PageHeader
-        title={String(row.name ?? row.code ?? module.singular)}
-        description={module.title + ' / ' + String(row.code ?? 'Record details')}
+        title={title}
+        description={module.title + ' / ' + String(row.code ?? 'รายละเอียดรายการ')}
+        breadcrumbs={[
+          { label: module.title, to: module.path },
+          { label: String(row.code ?? title) },
+        ]}
       >
         <Link className="button" to={module.path}>
-          Back to list
+          กลับไปหน้ารายการ
         </Link>
         {module.key === 'asset_disposals' &&
-          row.approval_status !== 'Approved' &&
+          row.approval_status === 'Pending' &&
           can(grants, 'asset_disposals', 'approve') && (
-            <button className="primary" onClick={() => setApprove(true)}>
-              Approve disposal
+            <>
+              <button type="button" onClick={() => setRejectOpen(true)}>
+                ไม่อนุมัติ
+              </button>
+              <button type="button" className="primary" onClick={() => setApprove(true)}>
+                อนุมัติจำหน่าย
+              </button>
+            </>
+          )}
+        {!module.immutable &&
+          !isDisposedAsset &&
+          !isLockedWO &&
+          can(grants, module.key, 'update') && (
+            <button type="button" className="primary" onClick={() => setForm(module)}>
+              แก้ไขรายการ
             </button>
           )}
-        {!module.immutable && can(grants, module.key, 'update') && (
-          <button className="primary" onClick={() => setForm(module)}>
-            Edit record
+        {module.key === 'assets' &&
+          !isDisposedAsset &&
+          can(grants, 'asset_assignments', 'create') && (
+            <button type="button" onClick={() => setForm(byKey.asset_assignments)}>
+              มอบหมาย / คืน
+            </button>
+          )}
+        {module.key === 'assets' &&
+          !isDisposedAsset &&
+          can(grants, 'maintenance_requests', 'create') && (
+            <button type="button" onClick={() => setForm(byKey.maintenance_requests)}>
+              แจ้งปัญหา
+            </button>
+          )}
+        {module.key === 'assets' && (
+          <div className="action-menu-wrap" ref={moreRef}>
+            <button
+              type="button"
+              aria-label="คำสั่งเพิ่มเติม"
+              aria-expanded={moreOpen}
+              onClick={() => setMoreOpen((v) => !v)}
+            >
+              <MoreHorizontal size={15} />
+              เพิ่มเติม
+            </button>
+            {moreOpen && (
+              <div className="action-menu panel" role="menu" aria-label="คำสั่งเพิ่มเติมของทรัพย์สิน">
+                {!isDisposedAsset && can(grants, 'asset_movements', 'create') && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreOpen(false);
+                      setForm(byKey.asset_movements);
+                    }}
+                  >
+                    <ArrowLeftRight size={14} />
+                    เคลื่อนย้ายทรัพย์สิน
+                  </button>
+                )}
+                {can(grants, 'assets', 'create') && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreOpen(false);
+                      setDuplicating(true);
+                      setForm(module);
+                    }}
+                  >
+                    <CopyPlus size={14} />
+                    คัดลอกทรัพย์สิน
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    setPrintDoc('handover');
+                  }}
+                >
+                  <Printer size={14} />
+                  ใบส่งมอบ PDF
+                </button>
+                {!isDisposedAsset && can(grants, 'asset_disposals', 'create') && (
+                  <>
+                    <div className="action-menu-divider" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="action-menu-danger"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        setForm(byKey.asset_disposals);
+                      }}
+                    >
+                      <Trash2 size={14} />
+                      ขอจำหน่ายทรัพย์สิน
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        {module.key === 'maintenance_requests' &&
+          !isClosedRequest &&
+          can(grants, 'work_orders', 'create') && (
+            <button type="button" className="primary" onClick={() => setForm(byKey.work_orders)}>
+              สร้างใบงานซ่อม
+            </button>
+          )}
+        {module.key === 'work_orders' && (
+          <button type="button" onClick={() => setPrintDoc('work_order')}>
+            <Printer size={15} />
+            พิมพ์ใบงาน PDF
           </button>
         )}
-        {module.key === 'assets' && can(grants, 'asset_assignments', 'create') && (
-          <button onClick={() => setForm(byKey.asset_assignments)}>Assign / return</button>
-        )}
-        {module.key === 'assets' && can(grants, 'maintenance_requests', 'create') && (
-          <button onClick={() => setForm(byKey.maintenance_requests)}>Report problem</button>
-        )}
-        {module.key === 'maintenance_requests' && can(grants, 'work_orders', 'create') && (
-          <button className="primary" onClick={() => setForm(byKey.work_orders)}>
-            Create work order
-          </button>
-        )}
-        {module.key === 'work_orders' && can(grants, 'inventory_transactions', 'create') && (
-          <button onClick={() => setForm(byKey.inventory_transactions)}>Use spare parts</button>
-        )}
+        {module.key === 'work_orders' &&
+          !isFinishedWO &&
+          can(grants, 'inventory_transactions', 'create') && (
+            <button type="button" onClick={() => setForm(byKey.inventory_transactions)}>
+              เบิกอะไหล่
+            </button>
+          )}
       </PageHeader>
+
+      {/* At-a-glance Asset Summary Strip */}
+      {module.key === 'assets' && (
+        <section className="asset-summary-strip panel no-print" aria-label="สรุปข้อมูลสำคัญของทรัพย์สิน">
+          <div className="asset-summary-item">
+            <span className="asset-summary-label">
+              <Tag size={13} /> สถานะ / รหัส
+            </span>
+            <div className="actions" style={{ gap: 6 }}>
+              <StatusBadge value={row.status} />
+              <strong>{String(row.code ?? '—')}</strong>
+            </div>
+          </div>
+          <div className="asset-summary-item">
+            <span className="asset-summary-label">
+              <User size={13} /> ผู้รับมอบหมาย / แผนก
+            </span>
+            <strong>
+              {labels.employee_id?.[String(row.employee_id)] ??
+                labels.department_id?.[String(row.department_id)] ??
+                'ยังไม่มอบหมาย'}
+            </strong>
+          </div>
+          <div className="asset-summary-item">
+            <span className="asset-summary-label">
+              <MapPin size={13} /> สถานที่ติดตั้ง
+            </span>
+            <strong>
+              {labels.location_id?.[String(row.location_id)] ??
+                labels.building_id?.[String(row.building_id)] ??
+                labels.site_id?.[String(row.site_id)] ??
+                'ไม่ระบุสถานที่'}
+            </strong>
+          </div>
+          <div className="asset-summary-item">
+            <span className="asset-summary-label">
+              <Calendar size={13} /> สิ้นสุดรับประกัน
+            </span>
+            <strong>{row.warranty_end ? formatDate(row.warranty_end) : 'ไม่ระบุ'}</strong>
+          </div>
+        </section>
+      )}
+
+      {/* One-Click IT Operations & Remote Support Bar */}
+      {module.key === 'assets' && Boolean(row.it_type) && (
+        <ItQuickTools
+          asset={row}
+          canUpdate={can(grants, 'assets', 'update')}
+          disabled={isDisposedAsset}
+        />
+      )}
+
+      {/* One-Click Work Order Workflow Bar */}
+      {module.key === 'work_orders' && !isLockedWO && (
+        <div className="workflow-bar panel">
+          <div className="workflow-bar-info">
+            <span className="muted">ขั้นตอนใบงานซ่อม:</span>
+            <StatusBadge value={row.status} />
+            <StatusBadge value={sla(row)} />
+          </div>
+          <div className="actions">
+            {['Open', 'Assigned', 'Waiting Parts', 'Waiting Vendor'].includes(String(row.status)) &&
+              can(grants, 'work_orders', 'update') && (
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={busy}
+                  onClick={() =>
+                    void quickWorkOrderUpdate(
+                      { status: 'In Progress' },
+                      row.started_at ? 'กลับมาดำเนินการซ่อมต่อแล้ว' : 'เริ่มดำเนินการซ่อมแล้ว',
+                    )
+                  }
+                >
+                  <Play size={15} />
+                  {row.started_at ? 'ดำเนินการต่อ' : 'เริ่มงานซ่อม'}
+                </button>
+              )}
+            {row.status === 'In Progress' && can(grants, 'work_orders', 'update') && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void quickWorkOrderUpdate({ status: 'Waiting Parts' }, 'เปลี่ยนสถานะเป็นรออะไหล่แล้ว')
+                  }
+                >
+                  <PauseCircle size={15} />
+                  รออะไหล่
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void quickWorkOrderUpdate(
+                      { status: 'Waiting Vendor' },
+                      'เปลี่ยนสถานะเป็นรอผู้ให้บริการแล้ว',
+                    )
+                  }
+                >
+                  รอผู้ให้บริการ
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={busy}
+                  onClick={() => {
+                    setRepairDetails(String(row.repair_details ?? ''));
+                    setRootCause(String(row.root_cause ?? ''));
+                    setCorrectiveAction(String(row.corrective_action ?? ''));
+                    setLaborHours(row.labor_hours != null ? String(row.labor_hours) : '');
+                    setDowntimeHours(row.downtime_hours != null ? String(row.downtime_hours) : '');
+                    setRepairCost(row.repair_cost != null ? String(row.repair_cost) : '');
+                    setLaborCost(row.labor_cost != null ? String(row.labor_cost) : '');
+                    setCompleteOpen(true);
+                  }}
+                >
+                  <CheckCircle2 size={15} />
+                  บันทึกซ่อมเสร็จ
+                </button>
+              </>
+            )}
+            {row.status === 'Completed' && can(grants, 'work_orders', 'approve') && (
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => setWoAction('verify')}
+              >
+                <ShieldCheck size={15} />
+                ตรวจรับงาน
+              </button>
+            )}
+            {row.status === 'Verified' && can(grants, 'work_orders', 'approve') && (
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => setWoAction('close')}
+              >
+                <Lock size={15} />
+                ปิดใบงาน
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="tabs" role="tablist">
         {tabs.map((t) => (
           <button
+            type="button"
             role="tab"
             aria-selected={tab === t}
             className={tab === t ? 'selected' : ''}
             key={t}
             onClick={() => setTab(t)}
           >
-            {t}
+            {thaiTab(t)}
           </button>
         ))}
       </div>
+
       {(tab === 'Overview' || tab === 'Location') && (
         <div className="detail-grid">
           <section className="panel padded">
             <div className="section-heading">
-              <h2>{tab === 'Location' ? 'Location & ownership' : 'Record overview'}</h2>
-              {row.status && <StatusBadge value={row.status} />}{' '}
-              {row.approval_status && <StatusBadge value={row.approval_status} />}
+              <h2>{tab === 'Location' ? 'สถานที่และผู้รับผิดชอบ' : 'ข้อมูลรายการ'}</h2>
+              <div className="actions">
+                {module.key === 'assets' && tab === 'Overview' && (
+                  <label className="check-row" style={{ margin: 0, fontWeight: 500 }}>
+                    <input
+                      type="checkbox"
+                      checked={showEmpty}
+                      onChange={(e) => setShowEmpty(e.target.checked)}
+                    />
+                    แสดงช่องที่ว่าง
+                  </label>
+                )}
+                {row.status && <StatusBadge value={row.status} />}
+                {row.approval_status && <StatusBadge value={row.approval_status} />}
+              </div>
             </div>
-            <dl className="definition-grid">
-              {module.fields
-                .filter(
-                  (f) =>
-                    tab !== 'Location' ||
-                    /location|company|site|building|floor|department|employee|custodian/.test(
-                      f.key,
-                    ),
-                )
-                .map((f) => (
-                  <div key={f.key}>
-                    <dt>{f.label}</dt>
-                    <dd>{labels[f.key]?.[String(row[f.key])] ?? String(row[f.key] ?? '—')}</dd>
-                  </div>
-                ))}
-            </dl>
+
+            {module.key === 'assets' && tab === 'Overview' ? (
+              <div className="detail-groups">
+                {assetGroups.map((group) => {
+                  const groupFields = module.fields.filter(
+                    (f) =>
+                      group.test(f.key) &&
+                      (showEmpty ||
+                        (row[f.key] !== null && row[f.key] !== undefined && row[f.key] !== '')),
+                  );
+                  if (!groupFields.length) return null;
+                  return (
+                    <div className="detail-group" key={group.title}>
+                      <h3 className="detail-group-title">{group.title}</h3>
+                      {renderFieldsList(groupFields)}
+                      {group.title === 'ข้อมูลเฉพาะอุปกรณ์ไอที' && row.last_seen_at && (
+                        <dl className="definition-grid" style={{ marginTop: 14 }}>
+                          <div>
+                            <dt>ออนไลน์ล่าสุด (จากระบบสแกน)</dt>
+                            <dd>{formatDate(row.last_seen_at, true)}</dd>
+                          </div>
+                        </dl>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <>
+                {renderFieldsList(
+                  module.fields.filter(
+                    (f) =>
+                      tab !== 'Location' ||
+                      /location|company|site|building|floor|department|employee|custodian/.test(
+                        f.key,
+                      ),
+                  ),
+                )}
+                <dl className="definition-grid" style={{ marginTop: 18 }}>
+                  {module.key === 'asset_disposals' && row.approved_at && (
+                    <div>
+                      <dt>วันที่พิจารณา</dt>
+                      <dd>{formatDate(row.approved_at, true)}</dd>
+                    </div>
+                  )}
+                  {module.key === 'asset_disposals' && row.rejection_reason && (
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <dt>เหตุผลที่ไม่อนุมัติ</dt>
+                      <dd>{String(row.rejection_reason)}</dd>
+                    </div>
+                  )}
+                </dl>
+              </>
+            )}
+
             {module.key === 'depreciation_records' && (
-              <p>
-                Annual: {money(depreciation(row).annual)} · Accumulated:{' '}
-                {money(depreciation(row).accumulated)} · Book value: {money(depreciation(row).book)}
+              <p style={{ marginTop: 18 }}>
+                ค่าเสื่อมต่อปี: {money(depreciation(row).annual)} · ค่าเสื่อมสะสม:{' '}
+                {money(depreciation(row).accumulated)} · มูลค่าตามบัญชี:{' '}
+                {money(depreciation(row).book)}
               </p>
             )}
             {module.key === 'work_orders' && (
-              <>
+              <div style={{ marginTop: 18 }}>
                 <p>
                   SLA: <StatusBadge value={sla(row)} />
                 </p>
                 <p>
-                  Total cost:{' '}
+                  ค่าใช้จ่ายรวม:{' '}
                   {money(
                     Number(
                       row.total_cost ??
@@ -200,37 +760,51 @@ export default function Detail({
                           Number(row.parts_cost ?? 0),
                     ),
                   )}{' '}
-                  · Parts: {money(Number(row.parts_cost ?? 0))}
+                  · ค่าอะไหล่: {money(Number(row.parts_cost ?? 0))}
                 </p>
                 {row.started_at && (
                   <p>
-                    Actual response:{' '}
+                    เวลาตอบรับจริง:{' '}
                     {(
                       (new Date(String(row.started_at)).getTime() -
                         new Date(String(row.created_at)).getTime()) /
                       3600000
                     ).toFixed(1)}{' '}
-                    hours
+                    ชั่วโมง
                   </p>
                 )}
                 {row.finished_at && (
                   <p>
-                    Actual resolution:{' '}
+                    เวลาซ่อมเสร็จจริง:{' '}
                     {(
                       (new Date(String(row.finished_at)).getTime() -
                         new Date(String(row.created_at)).getTime()) /
                       3600000
                     ).toFixed(1)}{' '}
-                    hours
+                    ชั่วโมง
                   </p>
                 )}
-              </>
+              </div>
             )}
           </section>
           {module.key === 'assets' && (
             <section className="panel padded">
               <QRLabel asset={row} />
-              <button onClick={() => window.print()}>Print asset label</button>
+              <button
+                type="button"
+                style={{ marginTop: 12, width: '100%' }}
+                onClick={() => {
+                  document.body.dataset.printMode = 'qr';
+                  const cleanup = () => {
+                    delete document.body.dataset.printMode;
+                    window.removeEventListener('afterprint', cleanup);
+                  };
+                  window.addEventListener('afterprint', cleanup);
+                  window.print();
+                }}
+              >
+                พิมพ์ป้ายทรัพย์สิน
+              </button>
             </section>
           )}
         </div>
@@ -238,22 +812,34 @@ export default function Detail({
       {tab === 'Overview' && ['roles', 'profiles'].includes(module.key) && (
         <AccessEditor module={module.key} record={row} />
       )}
-      {rel && <Records key={rel.key} module={byKey[rel.key]} fixedFilters={{ [rel.fk]: row.id }} />}
+      {tab === 'Overview' && module.key === 'work_orders' && (
+        <PMChecklist order={row} canEdit={can(grants, 'work_orders', 'update')} />
+      )}
+      {tab === 'Overview' && module.key === 'employees' && <EmployeeClearance employee={row} />}
+      {rel && (
+        <Records
+          key={rel.key}
+          module={byKey[rel.key]}
+          fixedFilters={{ [rel.fk]: row.id }}
+          embedded
+        />
+      )}
       {tab === 'Attachments' && <Attachments module={module.key} entityId={row.id} />}
       {tab === 'Audit History' && (
         <section className="panel padded">
-          <h2>Audit history</h2>
+          <h2>ประวัติการใช้งาน</h2>
           {history.isError ? (
-            <ErrorState />
+            <ErrorState retry={() => void history.refetch()} />
+          ) : !history.data?.rows.length ? (
+            <EmptyState text="ยังไม่มีประวัติการแก้ไขสำหรับรายการนี้" />
           ) : (
-            history.data?.rows.map((item) => (
+            history.data.rows.map((item) => (
               <article className="timeline-item" key={item.id}>
-                <StatusBadge value={item.action} />
-                <time>{String(item.created_at)}</time>
-                <details>
-                  <summary>Change details</summary>
-                  <pre>{JSON.stringify(item, null, 2)}</pre>
-                </details>
+                <div className="timeline-head">
+                  <StatusBadge value={item.action} />
+                  <time>{formatDate(item.created_at, true)}</time>
+                </div>
+                <AuditDiff item={item} module={module} />
               </article>
             ))
           )}
@@ -262,15 +848,60 @@ export default function Detail({
       {form && (
         <RecordForm
           module={form}
-          record={form.key === module.key ? row : undefined}
-          defaults={{
-            asset_id: module.key === 'assets' ? row.id : (row.asset_id ?? ''),
-            request_id: module.key === 'maintenance_requests' ? row.id : '',
-            work_order_id: module.key === 'work_orders' ? row.id : '',
-            kind: form.key === 'inventory_transactions' ? 'Issue' : 'assignment',
-          }}
+          record={form.key === module.key && !duplicating ? row : undefined}
+          defaults={
+            duplicating && module.key === 'assets'
+              ? {
+                  name: `${String(row.name ?? '')} (สำเนา)`,
+                  category_id: row.category_id ?? '',
+                  subcategory_id: row.subcategory_id ?? '',
+                  brand_id: row.brand_id ?? '',
+                  model_id: row.model_id ?? '',
+                  manufacturer_id: row.manufacturer_id ?? '',
+                  description: row.description ?? '',
+                  company_id: row.company_id ?? '',
+                  site_id: row.site_id ?? '',
+                  building_id: row.building_id ?? '',
+                  floor: row.floor ?? '',
+                  location_id: row.location_id ?? '',
+                  department_id: row.department_id ?? '',
+                  purchase_date: row.purchase_date ?? '',
+                  purchase_price: row.purchase_price ?? '',
+                  vendor_id: row.vendor_id ?? '',
+                  supplier: row.supplier ?? '',
+                  acquisition_method: row.acquisition_method ?? 'Purchase',
+                  warranty_start: row.warranty_start ?? '',
+                  warranty_end: row.warranty_end ?? '',
+                  warranty_provider: row.warranty_provider ?? '',
+                  status: 'in stock',
+                  it_type: row.it_type ?? '',
+                  operating_system: row.operating_system ?? '',
+                  os_version: row.os_version ?? '',
+                  cpu: row.cpu ?? '',
+                  ram: row.ram ?? '',
+                  storage: row.storage ?? '',
+                  gpu: row.gpu ?? '',
+                  domain: row.domain ?? '',
+                  antivirus: row.antivirus ?? '',
+                }
+              : {
+                  asset_id: module.key === 'assets' ? row.id : (row.asset_id ?? ''),
+                  request_id: module.key === 'maintenance_requests' ? row.id : '',
+                  work_order_id: module.key === 'work_orders' ? row.id : '',
+                  kind:
+                    form.key === 'inventory_transactions'
+                      ? 'Issue'
+                      : form.key === 'asset_movements'
+                        ? 'relocation'
+                        : 'assignment',
+                }
+          }
           busy={busy}
-          onClose={() => setForm(null)}
+          onClose={() => {
+            setForm(null);
+            setDuplicating(false);
+            if (initialEdit) navigate(`${module.path}/${id}`, { replace: true });
+          }}
           onSubmit={async (values) => {
             if (
               [
@@ -286,10 +917,117 @@ export default function Detail({
           }}
         />
       )}
+      {completeOpen && (
+        <Modal
+          title="บันทึกซ่อมเสร็จ · ปิดงานช่าง"
+          onClose={() => setCompleteOpen(false)}
+          busy={busy}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!repairDetails.trim()) {
+                toast.error('กรุณาระบุรายละเอียดการซ่อม');
+                return;
+              }
+              void quickWorkOrderUpdate(
+                {
+                  status: 'Completed',
+                  repair_details: repairDetails.trim(),
+                  root_cause: rootCause.trim() || null,
+                  corrective_action: correctiveAction.trim() || null,
+                  labor_hours: laborHours !== '' ? Number(laborHours) : null,
+                  downtime_hours: downtimeHours !== '' ? Number(downtimeHours) : null,
+                  repair_cost: repairCost !== '' ? Number(repairCost) : null,
+                  labor_cost: laborCost !== '' ? Number(laborCost) : null,
+                },
+                'บันทึกซ่อมเสร็จเรียบร้อยแล้ว',
+              );
+            }}
+          >
+            <div className="form-grid">
+              <label className="full">
+                รายละเอียดการซ่อม <span className="required">*</span>
+                <textarea
+                  rows={3}
+                  required
+                  value={repairDetails}
+                  onChange={(e) => setRepairDetails(e.target.value)}
+                  placeholder="สรุปการตรวจสอบและแก้ไขที่ดำเนินการ"
+                />
+              </label>
+              <label className="full">
+                สาเหตุหลัก (Root Cause)
+                <textarea
+                  rows={2}
+                  value={rootCause}
+                  onChange={(e) => setRootCause(e.target.value)}
+                />
+              </label>
+              <label className="full">
+                การแก้ไข (Corrective Action)
+                <textarea
+                  rows={2}
+                  value={correctiveAction}
+                  onChange={(e) => setCorrectiveAction(e.target.value)}
+                />
+              </label>
+              <label>
+                ชั่วโมงทำงาน
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={laborHours}
+                  onChange={(e) => setLaborHours(e.target.value)}
+                />
+              </label>
+              <label>
+                เวลาหยุดใช้งาน (ชั่วโมง)
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={downtimeHours}
+                  onChange={(e) => setDowntimeHours(e.target.value)}
+                />
+              </label>
+              <label>
+                ค่าซ่อม (บาท)
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={repairCost}
+                  onChange={(e) => setRepairCost(e.target.value)}
+                />
+              </label>
+              <label>
+                ค่าแรง (บาท)
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={laborCost}
+                  onChange={(e) => setLaborCost(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className="form-actions">
+              <button type="button" disabled={busy} onClick={() => setCompleteOpen(false)}>
+                ยกเลิก
+              </button>
+              <button className="primary" disabled={busy}>
+                {busy ? 'กำลังบันทึก…' : 'ยืนยันซ่อมเสร็จ'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
       {approve && (
         <ConfirmDialog
-          title="Approve asset disposal?"
-          message="This approval changes the asset lifecycle status and retains its history."
+          title="ยืนยันอนุมัติจำหน่ายทรัพย์สิน?"
+          message="การอนุมัติจะเปลี่ยนสถานะทรัพย์สิน คืนสิทธิ์ซอฟต์แวร์ และหยุดแผนบำรุงรักษาที่ผูกอยู่โดยเก็บประวัติไว้ทั้งหมด"
           busy={busy}
           onClose={() => setApprove(false)}
           onConfirm={async () => {
@@ -298,7 +1036,7 @@ export default function Detail({
               await rpc('approve_disposal', { p_id: row.id });
               void qc.invalidateQueries();
               setApprove(false);
-              toast.success('Disposal approved');
+              toast.success('อนุมัติจำหน่ายแล้ว');
             } catch (e) {
               toast.error(friendlyError(e));
             } finally {
@@ -307,13 +1045,92 @@ export default function Detail({
           }}
         />
       )}
+      {rejectOpen && (
+        <ConfirmDialog
+          title="ยืนยันไม่อนุมัติคำขอจำหน่าย?"
+          message="ทรัพย์สินจะยังคงอยู่ในสถานะเดิม และคำขอนี้จะถูกบันทึกว่าไม่อนุมัติ"
+          busy={busy}
+          onClose={() => setRejectOpen(false)}
+          onConfirm={async () => {
+            setBusy(true);
+            try {
+              await rpc('reject_disposal', { p_id: row.id, p_reason: rejectReason });
+              void qc.invalidateQueries();
+              setRejectOpen(false);
+              setRejectReason('');
+              toast.success('บันทึกว่าไม่อนุมัติแล้ว');
+            } catch (e) {
+              toast.error(friendlyError(e));
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <label>
+            เหตุผลที่ไม่อนุมัติ
+            <textarea
+              rows={2}
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              placeholder="ระบุเหตุผลประกอบการพิจารณา (ไม่บังคับ)"
+            />
+          </label>
+        </ConfirmDialog>
+      )}
+      {woAction && (
+        <ConfirmDialog
+          title={woAction === 'verify' ? 'ยืนยันตรวจรับใบงานซ่อม?' : 'ยืนยันปิดใบงานซ่อม?'}
+          message={
+            woAction === 'verify'
+              ? 'การตรวจรับจะบันทึกว่าตรวจสอบผลการซ่อมเรียบร้อยแล้ว'
+              : 'เมื่อปิดใบงานแล้วจะไม่สามารถกลับมาเปิดแก้ไขได้อีก'
+          }
+          busy={busy}
+          onClose={() => setWoAction(null)}
+          onConfirm={async () => {
+            setBusy(true);
+            try {
+              await rpc(woAction === 'verify' ? 'verify_work_order' : 'close_work_order', {
+                p_id: row.id,
+                p_notes: woNotes,
+              });
+              void qc.invalidateQueries();
+              setWoAction(null);
+              setWoNotes('');
+              toast.success(woAction === 'verify' ? 'ตรวจรับใบงานแล้ว' : 'ปิดใบงานเรียบร้อยแล้ว');
+            } catch (e) {
+              toast.error(friendlyError(e));
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <label>
+            หมายเหตุจากหัวหน้างาน
+            <textarea
+              rows={2}
+              value={woNotes}
+              onChange={(e) => setWoNotes(e.target.value)}
+              placeholder="ระบุหมายเหตุเพิ่มเติม (ไม่บังคับ)"
+            />
+          </label>
+        </ConfirmDialog>
+      )}
       {pending && (
         <ConfirmDialog
-          title="Confirm workflow action"
-          message="This action changes operational records and creates an audit entry."
+          title="ยืนยันการดำเนินงาน"
+          message="การดำเนินการนี้จะเปลี่ยนข้อมูลการปฏิบัติงานและบันทึกประวัติ"
           busy={busy}
           onClose={() => setPending(null)}
           onConfirm={() => void commit(pending)}
+        />
+      )}
+      {printDoc && (
+        <PrintDocumentModal
+          kind={printDoc}
+          row={row}
+          labels={labels}
+          onClose={() => setPrintDoc(null)}
         />
       )}
     </>

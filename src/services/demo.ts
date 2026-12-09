@@ -12,41 +12,41 @@ export function createDemo(): Record<string, Row[]> {
   const db: Record<string, Row[]> = Object.fromEntries(modules.map((m) => [m.key, []]));
   db.companies = [row('company-1', { code: 'CM', name: 'Cedar Manufacturing Co.' })];
   db.sites = [
-    row('site-1', { name: 'Bangkok Operations', company_id: 'company-1' }),
-    row('site-2', { name: 'Eastern Distribution Centre', company_id: 'company-1' }),
+    row('site-1', { name: 'ศูนย์ปฏิบัติงานกรุงเทพฯ', company_id: 'company-1' }),
+    row('site-2', { name: 'ศูนย์กระจายสินค้าภาคตะวันออก', company_id: 'company-1' }),
   ];
-  db.buildings = [row('building-1', { name: 'Main Office', site_id: 'site-1' })];
+  db.buildings = [row('building-1', { name: 'สำนักงานหลัก', site_id: 'site-1' })];
   db.departments = [
-    'IT',
-    'HR',
-    'Accounting',
-    'Production',
-    'QA',
-    'Engineering',
-    'Warehouse',
-    'Purchasing',
-    'Administration',
+    'เทคโนโลยีสารสนเทศ',
+    'ทรัพยากรบุคคล',
+    'บัญชี',
+    'ผลิต',
+    'ประกันคุณภาพ',
+    'วิศวกรรม',
+    'คลังสินค้า',
+    'จัดซื้อ',
+    'งานธุรการ',
   ].map((name, i) => row('dept-' + i, { name, site_id: 'site-1' }));
   db.locations = [
-    'IT Office · Floor 2',
-    'Production Line A',
-    'Server Room',
-    'Warehouse A',
-    'Quality Lab',
+    'สำนักงานไอที · ชั้น 2',
+    'สายการผลิต A',
+    'ห้องเซิร์ฟเวอร์',
+    'คลังสินค้า A',
+    'ห้องปฏิบัติการคุณภาพ',
   ].map((name, i) => row('loc-' + i, { name, building_id: 'building-1' }));
   db.asset_categories = [
-    'Computers',
-    'Production Equipment',
-    'Network & Infrastructure',
-    'Office Equipment',
-    'Vehicles',
+    'คอมพิวเตอร์',
+    'อุปกรณ์การผลิต',
+    'เครือข่ายและโครงสร้างพื้นฐาน',
+    'อุปกรณ์สำนักงาน',
+    'ยานพาหนะ',
   ].map((name, i) => row('cat-' + i, { name }));
   db.brands = ['Lenovo', 'Dell', 'Zebra', 'Grundfos'].map((name, i) => row('brand-' + i, { name }));
   db.employees = ['Narin S.', 'Anong P.', 'Krit T.'].map((name, i) =>
     row('emp-' + i, { name, code: 'EMP-00' + (i + 1), department_id: 'dept-' + i }),
   );
   db.profiles = [
-    row(demoUser, { name: 'Demo Administrator', email: 'demo@example.test' }),
+    row(demoUser, { name: 'ผู้ดูแลระบบทดลอง', email: 'demo@example.test' }),
     row('tech-1', { name: 'Krit T.', email: 'krit@example.test' }),
   ];
   db.vendors = [
@@ -61,17 +61,17 @@ export function createDemo(): Record<string, Row[]> {
   ];
   const names = [
     'ThinkPad T14 Gen 5',
-    'Production Conveyor A1',
-    'Core Network Switch',
-    'Warehouse Label Printer',
-    'Cold Storage Pump',
+    'สายพานการผลิต A1',
+    'สวิตช์เครือข่ายหลัก',
+    'เครื่องพิมพ์ฉลากคลังสินค้า',
+    'ปั๊มห้องเย็น',
     'Dell Latitude 5450',
-    'Quality Lab Workstation',
-    'Application Server R450',
-    'Office Laser Printer',
-    'Electric Pallet Truck',
-    'Packing Line Controller',
-    'Conference Display',
+    'คอมพิวเตอร์ห้องปฏิบัติการคุณภาพ',
+    'เซิร์ฟเวอร์แอปพลิเคชัน R450',
+    'เครื่องพิมพ์เลเซอร์สำนักงาน',
+    'รถลากพาเลทไฟฟ้า',
+    'ชุดควบคุมสายบรรจุ',
+    'จอแสดงผลห้องประชุม',
   ];
   db.assets = names.map((name, i) =>
     row('asset-' + i, {
@@ -107,19 +107,25 @@ export function createDemo(): Record<string, Row[]> {
       it_type: [0, 2, 3, 5, 6, 7, 8].includes(i)
         ? i === 7
           ? 'Server'
-          : i === 3
-            ? 'Printer'
-            : 'Laptop'
+          : i === 6
+            ? 'Desktop'
+            : i === 3 || i === 8
+              ? 'Printer'
+              : i === 2
+                ? 'Switch'
+                : 'Laptop'
         : null,
-      hostname: 'CM-DEVICE-' + (i + 1),
-      ip_address: '192.168.10.' + (10 + i),
+      hostname: [0, 2, 3, 5, 6, 7, 8].includes(i) ? 'CM-DEVICE-' + (i + 1) : null,
+      ip_address: [0, 2, 3, 5, 6, 7, 8].includes(i)
+        ? `192.168.${i >= 6 ? 1 : 0}.${10 + i}`
+        : null,
     }),
   );
   db.maintenance_requests = [
     row('request-1', {
       code: 'MR-2026-000001',
       asset_id: 'asset-3',
-      description: 'Printer feed jams during label runs',
+      description: 'เครื่องพิมพ์ติดขัดขณะพิมพ์ฉลาก',
       priority: 'High',
       status: 'In Progress',
       created_by: demoUser,
@@ -128,7 +134,7 @@ export function createDemo(): Record<string, Row[]> {
     row('request-2', {
       code: 'MR-2026-000002',
       asset_id: 'asset-10',
-      description: 'Controller display intermittently disconnects',
+      description: 'หน้าจอชุดควบคุมขาดการเชื่อมต่อเป็นระยะ',
       priority: 'Medium',
       status: 'New',
       created_by: demoUser,
@@ -159,28 +165,28 @@ export function createDemo(): Record<string, Row[]> {
   ];
   db.pm_plans = [
     row('pm-1', {
-      name: 'Monthly pump inspection',
+      name: 'ตรวจสอบปั๊มประจำเดือน',
       asset_id: 'asset-4',
       recurrence: 'monthly',
       next_maintenance: date(3),
       active: true,
-      checklist: 'Inspect seals\nCheck vibration\nRecord pressure',
+      checklist: 'ตรวจสอบซีล\nตรวจสอบการสั่นสะเทือน\nบันทึกแรงดัน',
       estimated_hours: 2,
     }),
     row('pm-2', {
-      name: 'Server health check',
+      name: 'ตรวจสอบสภาพเซิร์ฟเวอร์',
       asset_id: 'asset-7',
       recurrence: 'weekly',
       next_maintenance: date(-2),
       active: true,
-      checklist: 'Review event logs\nVerify backup\nCheck cooling',
+      checklist: 'ตรวจสอบบันทึกเหตุการณ์\nตรวจสอบข้อมูลสำรอง\nตรวจสอบระบบระบายความร้อน',
       estimated_hours: 1,
     }),
   ];
   db.spare_parts = [
     row('part-1', {
       code: 'SP-000001',
-      name: 'Printer feed roller kit',
+      name: 'ชุดลูกกลิ้งป้อนกระดาษเครื่องพิมพ์',
       quantity: 2,
       minimum_quantity: 3,
       reorder_quantity: 8,
@@ -189,7 +195,7 @@ export function createDemo(): Record<string, Row[]> {
     }),
     row('part-2', {
       code: 'SP-000002',
-      name: 'Pump mechanical seal',
+      name: 'ซีลปั๊ม',
       quantity: 12,
       minimum_quantity: 4,
       reorder_quantity: 10,
@@ -207,7 +213,7 @@ export function createDemo(): Record<string, Row[]> {
   ];
   db.software_licenses = [
     row('license-1', {
-      name: 'Office productivity seats',
+      name: 'สิทธิ์ใช้งานซอฟต์แวร์สำนักงาน',
       software_id: 'soft-1',
       purchased_quantity: 25,
       license_type: 'Per User',
@@ -221,7 +227,7 @@ export function createDemo(): Record<string, Row[]> {
   db.contracts = [
     row('contract-1', {
       code: 'CTR-2026-001',
-      name: 'Infrastructure support',
+      name: 'บริการดูแลโครงสร้างพื้นฐาน',
       vendor_id: 'vendor-1',
       start_date: date(-330),
       end_date: date(35),
@@ -248,7 +254,14 @@ export function createDemo(): Record<string, Row[]> {
     'Requester',
     'Viewer',
   ].map((name, i) => row('role-' + i, { name }));
+  db.priorities = [
+    row('prio-low', { code: 'Low', name: 'Low', response_hours: 24, resolution_hours: 72 }),
+    row('prio-med', { code: 'Medium', name: 'Medium', response_hours: 8, resolution_hours: 48 }),
+    row('prio-high', { code: 'High', name: 'High', response_hours: 4, resolution_hours: 24 }),
+    row('prio-crit', { code: 'Critical', name: 'Critical', response_hours: 2, resolution_hours: 8 }),
+  ];
   db.system_settings = [
+    row('setting-0', { name: 'company_name', value: 'CM Asset 360' }),
     row('setting-1', { name: 'warranty_warning_days', value: '30' }),
     row('setting-2', { name: 'license_warning_days', value: '30' }),
   ];
@@ -256,5 +269,8 @@ export function createDemo(): Record<string, Row[]> {
   db.attachments = [];
   db.role_permissions = [];
   db.user_roles = [];
+  db.stocktake_sessions = [];
+  db.stocktake_items = [];
+  db.discovered_devices = [];
   return db;
 }

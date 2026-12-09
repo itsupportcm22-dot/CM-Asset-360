@@ -9,14 +9,18 @@
     "lint": "eslint . --max-warnings 0",
     "test": "vitest run",
     "preview": "vite preview --host 127.0.0.1",
+    "local": "node scripts/local-server.mjs",
+    "local:lan": "node scripts/local-server.mjs --lan",
     "test:db": "node scripts/test-database.mjs",
-    "test:browser": "node scripts/test-browser.mjs"
+    "test:browser": "node scripts/test-browser.mjs",
+    "test:local": "node scripts/test-local.mjs"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",
     "@supabase/supabase-js": "^2.57.4",
     "@tanstack/react-query": "^5.90.2",
     "date-fns": "^4.1.0",
+    "jsqr": "^1.4.0",
     "lucide-react": "^0.468.0",
     "qrcode": "^1.5.4",
     "react": "^19.1.1",

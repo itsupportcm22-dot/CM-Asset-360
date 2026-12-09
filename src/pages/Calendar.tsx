@@ -1,53 +1,161 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { addMonths, format, startOfMonth, startOfWeek, addDays, isSameMonth } from 'date-fns';
+import {
+  addMonths,
+  format,
+  startOfMonth,
+  startOfWeek,
+  addDays,
+  isSameMonth,
+} from 'date-fns';
 import { toast } from 'sonner';
-import { list, rpc } from '../services/data';
-import { PageHeader, ErrorState, LoadingSkeleton } from '../components/ui';
+import { list, localToday, rpc } from '../services/data';
+import { PageHeader, ErrorState, LoadingSkeleton, EmptyState } from '../components/ui';
 import { can, friendlyError } from '../lib/permissions';
 import { useAuth } from '../app/auth';
+import { formatDate, t } from '../lib/locale';
+import type { Row } from '../types/domain';
+
+type CalEvent = {
+  id: string;
+  title: string;
+  date: string;
+  path: string;
+  kind: 'pm' | 'pm-projected' | 'pm-overdue' | 'wo';
+};
+
+function stepPmDate(base: Date, recurrence: string, intervalDays: number): Date {
+  const months: Record<string, number> = {
+    monthly: 1,
+    quarterly: 3,
+    'six-monthly': 6,
+    yearly: 12,
+  };
+  if (months[recurrence]) return addMonths(base, months[recurrence]);
+  return addDays(base, recurrence === 'weekly' ? 7 : recurrence === 'custom' ? Math.max(1, intervalDays) : 1);
+}
+
+function projectPlanOccurrences(plan: Row, rangeStart: string, rangeEnd: string, today: string): CalEvent[] {
+  if (!plan.active || !plan.next_maintenance) return [];
+  const nextStr = String(plan.next_maintenance);
+  const recurrence = String(plan.recurrence ?? 'monthly');
+  const intervalDays = Number(plan.interval_days) || 30;
+  const out: CalEvent[] = [];
+
+  if (nextStr >= rangeStart && nextStr <= rangeEnd) {
+    out.push({
+      id: `${plan.id}:${nextStr}`,
+      title: String(plan.name),
+      date: nextStr,
+      path: '/maintenance/preventive/' + plan.id,
+      kind: nextStr < today ? 'pm-overdue' : 'pm',
+    });
+  }
+
+  // Project upcoming recurring occurrences into future months (capped safely at 60 steps).
+  let cursor = new Date(nextStr + 'T00:00:00');
+  if (Number.isNaN(cursor.getTime())) return out;
+  for (let i = 0; i < 60; i++) {
+    cursor = stepPmDate(cursor, recurrence, intervalDays);
+    const iso = format(cursor, 'yyyy-MM-dd');
+    if (iso > rangeEnd) break;
+    if (iso >= rangeStart) {
+      out.push({
+        id: `${plan.id}:${iso}`,
+        title: `${String(plan.name)} (รอบล่วงหน้า)`,
+        date: iso,
+        path: '/maintenance/preventive/' + plan.id,
+        kind: 'pm-projected',
+      });
+    }
+  }
+  return out;
+}
+
 export default function Calendar() {
-  const [month, setMonth] = useState(new Date()),
-    [view, setView] = useState('Month'),
-    [busy, setBusy] = useState(false);
-  const qc = useQueryClient(),
-    { grants } = useAuth();
+  const [month, setMonth] = useState(new Date());
+  const [view, setView] = useState<'Month' | 'List'>(() =>
+    typeof window !== 'undefined' && window.innerWidth <= 800 ? 'List' : 'Month',
+  );
+  const [busy, setBusy] = useState(false);
+  const qc = useQueryClient();
+  const { grants } = useAuth();
+
+  const canPlans = can(grants, 'pm_plans', 'view');
+  const canOrders = can(grants, 'work_orders', 'view');
+
+  // Fetch once and cache across month navigation instead of refetching 1,000 rows on every Next/Prev click!
   const query = useQuery({
-    queryKey: ['calendar', format(month, 'yyyy-MM')],
+    queryKey: ['calendar-source', canPlans, canOrders],
+    staleTime: 60000,
+    enabled: canPlans || canOrders,
     queryFn: async () => {
       const [p, w] = await Promise.all([
-        list('pm_plans', { size: 500 }),
-        list('work_orders', { size: 500 }),
+        canPlans ? list('pm_plans', { size: 500 }) : Promise.resolve({ rows: [] as Row[], count: 0 }),
+        canOrders
+          ? list('work_orders', { size: 500 })
+          : Promise.resolve({ rows: [] as Row[], count: 0 }),
       ]);
       return {
-        events: [
-          ...p.rows.map((r) => ({
-            id: r.id,
-            title: r.name,
-            date: r.next_maintenance,
-            path: '/maintenance/preventive/',
-          })),
-          ...w.rows.map((r) => ({
-            id: r.id,
-            title: r.code,
-            date: r.scheduled_date,
-            path: '/maintenance/work-orders/',
-          })),
-        ],
+        plans: p.rows,
+        orders: w.rows,
         limited: p.count > 500 || w.count > 500,
       };
     },
   });
+
+  const today = localToday();
   const start = startOfWeek(startOfMonth(month), { weekStartsOn: 1 });
+  const gridDays = useMemo(() => Array.from({ length: 42 }, (_, i) => addDays(start, i)), [start]);
+  const rangeStart = format(gridDays[0], 'yyyy-MM-dd');
+  const rangeEnd = format(gridDays[41], 'yyyy-MM-dd');
+  const monthPrefix = format(month, 'yyyy-MM');
+
+  const events = useMemo(() => {
+    if (!query.data) return [];
+    const listEvents: CalEvent[] = [];
+    for (const plan of query.data.plans) {
+      listEvents.push(...projectPlanOccurrences(plan, rangeStart, rangeEnd, today));
+    }
+    for (const wo of query.data.orders) {
+      if (!wo.scheduled_date) continue;
+      const d = String(wo.scheduled_date);
+      if (d >= rangeStart && d <= rangeEnd) {
+        listEvents.push({
+          id: 'wo:' + wo.id,
+          title: String(wo.code),
+          date: d,
+          path: '/maintenance/work-orders/' + wo.id,
+          kind: 'wo',
+        });
+      }
+    }
+    return listEvents;
+  }, [query.data, rangeStart, rangeEnd, today]);
+
+  const monthEvents = useMemo(
+    () =>
+      events
+        .filter((e) => e.date.startsWith(monthPrefix))
+        .sort((a, b) => a.date.localeCompare(b.date)),
+    [events, monthPrefix],
+  );
+
+  if (!canPlans && !canOrders) {
+    return <EmptyState text="คุณไม่มีสิทธิ์เข้าถึงปฏิทินซ่อมบำรุง" />;
+  }
+
   return (
     <>
       <PageHeader
-        title="Maintenance calendar"
-        description="Plan ahead. Keep every service on schedule."
+        title="ปฏิทินซ่อมบำรุง"
+        description="วางแผนงานล่วงหน้าและติดตามการบำรุงรักษาตามกำหนด (รวมการคาดการณ์รอบถัดไป)"
+        breadcrumbs={[{ label: 'งานซ่อมบำรุง' }, { label: 'ปฏิทินบำรุงรักษา' }]}
       >
         {can(grants, 'pm_plans', 'create') && (
           <button
+            type="button"
             className="primary"
             disabled={busy}
             onClick={async () => {
@@ -55,7 +163,7 @@ export default function Calendar() {
               try {
                 const count = await rpc('generate_pm_orders');
                 void qc.invalidateQueries();
-                toast.success(String(count) + ' due work orders generated');
+                toast.success(String(count) + ' ใบงานตามกำหนดถูกสร้างแล้ว');
               } catch (e) {
                 toast.error(friendlyError(e));
               } finally {
@@ -63,65 +171,102 @@ export default function Calendar() {
               }
             }}
           >
-            Generate due work orders
+            สร้างใบงานที่ถึงกำหนด
           </button>
         )}
       </PageHeader>
       <section className="panel padded">
         <div className="section-heading">
           <div className="actions">
-            <button onClick={() => setMonth(addMonths(month, -1))}>← Previous</button>
-            <h2>{format(month, 'MMMM yyyy')}</h2>
-            <button onClick={() => setMonth(addMonths(month, 1))}>Next →</button>
+            <button type="button" onClick={() => setMonth(addMonths(month, -1))}>
+              ← ก่อนหน้า
+            </button>
+            <button type="button" onClick={() => setMonth(new Date())}>
+              วันนี้
+            </button>
+            <h2 style={{ margin: '0 8px' }}>
+              {month.toLocaleDateString('th-TH', { month: 'long', year: 'numeric' })}
+            </h2>
+            <button type="button" onClick={() => setMonth(addMonths(month, 1))}>
+              ถัดไป →
+            </button>
           </div>
-          <select aria-label="Calendar view" value={view} onChange={(e) => setView(e.target.value)}>
-            <option>Month</option>
-            <option>List</option>
-          </select>
+          <div className="actions">
+            <span className="cal-legend">
+              <i className="cal-dot pm" /> แผน PM
+              <i className="cal-dot overdue" /> เกินกำหนด
+              <i className="cal-dot wo" /> ใบงานซ่อม
+            </span>
+            <select
+              aria-label="มุมมองปฏิทิน"
+              value={view}
+              onChange={(e) => setView(e.target.value as 'Month' | 'List')}
+            >
+              <option value="Month">รายเดือน</option>
+              <option value="List">รายการ</option>
+            </select>
+          </div>
         </div>
         {query.isLoading ? (
           <LoadingSkeleton />
         ) : query.isError ? (
-          <ErrorState />
+          <ErrorState retry={() => void query.refetch()} />
         ) : (
           <>
             {query.data?.limited && (
               <p className="notice">
-                Showing the first 500 records per type. Use the maintenance lists for the complete
-                schedule.
+                แสดง 500 รายการแรกต่อประเภท ดูตารางงานทั้งหมดได้ในหน้ารายการซ่อมบำรุง
               </p>
             )}
             {view === 'Month' ? (
               <div className="calendar">
                 {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (
-                  <b key={d}>{d}</b>
+                  <b key={d}>{t(d)}</b>
                 ))}
-                {Array.from({ length: 42 }, (_, i) => addDays(start, i)).map((day) => (
-                  <div
-                    key={day.toISOString()}
-                    className={'calendar-day ' + (!isSameMonth(day, month) ? 'outside' : '')}
-                  >
-                    <span>{format(day, 'd')}</span>
-                    {query.data?.events
-                      .filter((e) => e.date === format(day, 'yyyy-MM-dd'))
-                      .map((e) => (
-                        <Link key={e.path + e.id} to={e.path + e.id}>
-                          {e.title}
-                        </Link>
-                      ))}
-                  </div>
-                ))}
+                {gridDays.map((day) => {
+                  const iso = format(day, 'yyyy-MM-dd');
+                  const isToday = iso === today;
+                  if (!canPlans && !canOrders) {
+    return <EmptyState text="คุณไม่มีสิทธิ์เข้าถึงปฏิทินซ่อมบำรุง" />;
+  }
+
+  return (
+                    <div
+                      key={iso}
+                      className={
+                        'calendar-day' +
+                        (!isSameMonth(day, month) ? ' outside' : '') +
+                        (isToday ? ' today' : '')
+                      }
+                    >
+                      <span className={isToday ? 'today-pill' : ''}>{format(day, 'd')}</span>
+                      {events
+                        .filter((e) => e.date === iso)
+                        .map((e) => (
+                          <Link key={e.id} to={e.path} className={'cal-event cal-' + e.kind}>
+                            {e.title}
+                          </Link>
+                        ))}
+                    </div>
+                  );
+                })}
               </div>
+            ) : monthEvents.length ? (
+              monthEvents.map((e) => (
+                <Link className="activity-row" key={e.id} to={e.path}>
+                  <div>
+                    <span className={'badge ' + (e.kind === 'pm-overdue' ? 'red' : e.kind === 'wo' ? 'gold' : 'blue')}>
+                      {e.kind === 'wo' ? 'ใบงานซ่อม' : e.kind === 'pm-overdue' ? 'PM เกินกำหนด' : 'แผน PM'}
+                    </span>
+                    <strong>{e.title}</strong>
+                  </div>
+                  <span>{formatDate(e.date)}</span>
+                </Link>
+              ))
             ) : (
-              query.data?.events
-                .filter((e) => String(e.date).startsWith(format(month, 'yyyy-MM')))
-                .sort((a, b) => String(a.date).localeCompare(String(b.date)))
-                .map((e) => (
-                  <Link className="activity-row" key={e.path + e.id} to={e.path + e.id}>
-                    {e.title}
-                    <span>{e.date}</span>
-                  </Link>
-                ))
+              <EmptyState
+                text={`ไม่มีกำหนดงานซ่อมบำรุงในเดือน ${month.toLocaleDateString('th-TH', { month: 'long', year: 'numeric' })}`}
+              />
             )}
           </>
         )}

@@ -1,35 +1,58 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { addDays, format } from 'date-fns';
-import { list, all, audit } from '../services/data';
+import { list, all, audit, localToday } from '../services/data';
 import { useAuth } from '../app/auth';
 import { can, friendlyError } from '../lib/permissions';
 import { ReferenceSelect } from '../components/RecordForm';
 import { PageHeader, LoadingSkeleton, ErrorState, EmptyState, StatusBadge } from '../components/ui';
+import { formatDate, localizeExportRows } from '../lib/locale';
+
 export default function Warranty() {
   const { grants } = useAuth();
-  const [filters, setFilters] = useState<Record<string, string>>({}),
-    [search, setSearch] = useState(''),
-    [page, setPage] = useState(0),
-    [days, setDays] = useState(30),
-    [busy, setBusy] = useState(false);
+  const [searchParams] = useSearchParams();
+  const initialWarranty = searchParams.get('__warranty') ?? '';
+  const [filters, setFilters] = useState<Record<string, string>>(() =>
+    initialWarranty ? ({ __warranty: initialWarranty } as Record<string, string>) : {},
+  );
+  const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [page, setPage] = useState(0);
+  const [days, setDays] = useState(() =>
+    [30, 60, 90].includes(Number(initialWarranty)) ? Number(initialWarranty) : 30,
+  );
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search), 220);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const canView = can(grants, 'warranties', 'view') || can(grants, 'assets', 'view');
+
   const query = useQuery({
-    queryKey: ['warranty-overview', filters, search, page],
-    queryFn: () => list('warranty_overview', { filters, search, page }),
+    queryKey: ['warranty-overview', filters, debouncedSearch, page],
+    queryFn: () => list('warranty_overview', { filters, search: debouncedSearch, page }),
+    enabled: canView,
   });
-  const today = format(new Date(), 'yyyy-MM-dd'),
-    soon = format(addDays(new Date(), days), 'yyyy-MM-dd');
+
+  if (!canView) return <EmptyState text="คุณไม่มีสิทธิ์เข้าถึงหมวดงานนี้" />;
+
+  const today = localToday();
+  const soon = format(addDays(new Date(), days), 'yyyy-MM-dd');
+
   return (
     <>
       <PageHeader
-        title="Warranty overview"
-        description="Primary asset warranties and additional coverage, in one register."
+        title="ภาพรวมการรับประกัน"
+        description="รวมประกันหลักของทรัพย์สินและประกันเพิ่มเติมไว้ในทะเบียนเดียว"
+        breadcrumbs={[{ label: 'จัดซื้อ สัญญา และการเงิน' }, { label: 'การรับประกัน' }]}
       >
         {can(grants, 'warranties', 'create') && (
           <Link className="button primary" to="/warranty/new">
-            Add warranty
+            เพิ่มการรับประกัน
           </Link>
         )}
         <button
@@ -41,8 +64,12 @@ export default function Warranty() {
               await audit('warranties', 'EXPORT');
               const XLSX = await import('xlsx');
               const wb = XLSX.utils.book_new();
-              XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Warranties');
-              XLSX.writeFile(wb, 'warranties.xlsx');
+              XLSX.utils.book_append_sheet(
+                wb,
+                XLSX.utils.json_to_sheet(localizeExportRows(rows)),
+                'การรับประกัน',
+              );
+              XLSX.writeFile(wb, 'warranties-' + today + '.xlsx');
             } catch (e) {
               toast.error(friendlyError(e));
             } finally {
@@ -50,13 +77,13 @@ export default function Warranty() {
             }
           }}
         >
-          Export Excel
+          ส่งออก Excel
         </button>
       </PageHeader>
       <section className="panel">
         <div className="filters">
           <label>
-            Search
+            ค้นหา
             <input
               value={search}
               onChange={(e) => {
@@ -66,9 +93,9 @@ export default function Warranty() {
             />
           </label>
           {[
-            { key: 'asset_id', label: 'Asset', ref: 'assets' },
-            { key: 'vendor_id', label: 'Vendor', ref: 'vendors' },
-            { key: 'department_id', label: 'Department', ref: 'departments' },
+            { key: 'asset_id', label: 'ทรัพย์สิน', ref: 'assets' },
+            { key: 'vendor_id', label: 'ผู้ขาย / ผู้ให้บริการ', ref: 'vendors' },
+            { key: 'department_id', label: 'แผนก', ref: 'departments' },
           ].map((f) => (
             <label key={f.key}>
               {f.label}
@@ -83,7 +110,7 @@ export default function Warranty() {
             </label>
           ))}
           <label>
-            Warning period
+            ช่วงแจ้งเตือนล่วงหน้า
             <select
               value={days}
               onChange={(e) => {
@@ -95,13 +122,13 @@ export default function Warranty() {
             >
               {[30, 60, 90].map((n) => (
                 <option value={n} key={n}>
-                  {n} days
+                  {n} วัน
                 </option>
               ))}
             </select>
           </label>
           <label>
-            Coverage
+            ความคุ้มครอง
             <select
               value={filters.__warranty ?? ''}
               onChange={(e) => {
@@ -109,17 +136,30 @@ export default function Warranty() {
                 setPage(0);
               }}
             >
-              <option value="">All</option>
-              <option value="active">Active</option>
-              <option value={String(days)}>Expiring soon</option>
-              <option value="expired">Expired</option>
+              <option value="">ทั้งหมด</option>
+              <option value="active">ใช้งานอยู่</option>
+              <option value={String(days)}>ใกล้หมดอายุ</option>
+              <option value="expired">หมดอายุ</option>
             </select>
           </label>
+          {(search || Object.values(filters).some(Boolean)) && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearch('');
+                setDebouncedSearch('');
+                setFilters({});
+                setPage(0);
+              }}
+            >
+              ล้างตัวกรอง
+            </button>
+          )}
         </div>
         {query.isLoading ? (
           <LoadingSkeleton />
         ) : query.isError ? (
-          <ErrorState />
+          <ErrorState retry={() => void query.refetch()} />
         ) : !query.data?.rows.length ? (
           <EmptyState />
         ) : (
@@ -127,11 +167,11 @@ export default function Warranty() {
             <table>
               <thead>
                 <tr>
-                  <th>Asset</th>
-                  <th>Coverage</th>
-                  <th>Start</th>
-                  <th>Expires</th>
-                  <th>Status</th>
+                  <th>ทรัพย์สิน</th>
+                  <th>ความคุ้มครอง</th>
+                  <th>เริ่ม</th>
+                  <th>หมดอายุ</th>
+                  <th>สถานะ</th>
                 </tr>
               </thead>
               <tbody>
@@ -142,9 +182,9 @@ export default function Warranty() {
                         {r.asset_code} · {r.name}
                       </Link>
                     </td>
-                    <td>{r.provider ?? 'Primary coverage'}</td>
-                    <td>{r.start_date ?? '—'}</td>
-                    <td>{r.end_date ?? '—'}</td>
+                    <td>{r.provider ?? 'ประกันหลัก'}</td>
+                    <td>{formatDate(r.start_date)}</td>
+                    <td>{formatDate(r.end_date)}</td>
                     <td>
                       <StatusBadge
                         value={
@@ -166,17 +206,17 @@ export default function Warranty() {
         )}
         <footer className="pagination">
           <span>
-            {query.data?.count ?? 0} warranties · Page {page + 1}
+            {query.data?.count ?? 0} รายการรับประกัน · หน้า {page + 1}
           </span>
           <div className="actions">
             <button disabled={!page} onClick={() => setPage(page - 1)}>
-              Previous
+              ก่อนหน้า
             </button>
             <button
               disabled={(page + 1) * 20 >= (query.data?.count ?? 0)}
               onClick={() => setPage(page + 1)}
             >
-              Next
+              ถัดไป
             </button>
           </div>
         </footer>

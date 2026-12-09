@@ -1,10 +1,11 @@
 import type { Field, Module } from '../types/domain';
+import { t } from './locale';
 const f = (
   key: string,
   label: string,
   type: Field['type'] = 'text',
   extra: Partial<Field> = {},
-): Field => ({ key, label, type, ...extra });
+): Field => ({ key, label: t(label), type, ...extra });
 const r = (key: string, label: string, ref: string, required = false) =>
   f(key, label, 'select', { ref, required });
 const s = (key: string, label: string, options: string[], required = false) =>
@@ -22,8 +23,8 @@ const make = (
   options: Partial<Module> = {},
 ): Module => ({
   key,
-  title,
-  singular:
+  title: t(title),
+  singular: t(
     (
       {
         companies: 'Company',
@@ -32,9 +33,12 @@ const make = (
         maintenance_categories: 'Maintenance category',
         pm_plans: 'PM plan',
         roles: 'Role',
+        priorities: 'Priority',
+        status_values: 'Status Value',
         purchase_records: 'Purchase record',
       } as Record<string, string>
     )[key] ?? title.replace(/s$/, ''),
+  ),
   group,
   path: '/' + key.replaceAll('_', '-'),
   fields,

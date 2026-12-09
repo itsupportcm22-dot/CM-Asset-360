@@ -11,7 +11,9 @@ npm install
 npm run dev
 ```
 
-Open the URL printed by Vite (normally http://127.0.0.1:5173). Click **Enter demo workspace** when no environment variables are configured.
+Open the URL printed by Vite (normally http://127.0.0.1:5173). Click **เข้าสู่ระบบทดลอง** when no environment variables are configured.
+
+The application interface is Thai, including navigation, forms, statuses, validation, notifications, calendar and report headings. Dates display using the Thai Buddhist calendar; form inputs and exported dates retain Gregorian ISO values. Stored enum codes and existing user-entered data are preserved. Asset import accepts Thai or English column keys and Thai or original status values. Product names, asset codes, URLs, UUIDs and technical abbreviations remain intact.
 
 ```sh
 npm run lint
@@ -134,11 +136,15 @@ select cron.schedule(
 
 Inspect `cron.job_run_details` after deployment. No browser tab needs to remain open. Plan dates follow the database date/timezone; configure the operational timezone consistently (Asia/Bangkok for this installation). The schedule is intentionally not enabled by a migration.
 
-## Demo Mode
+## Local trial mode
 
-With both Supabase variables blank, the app uses fictional data in memory. The demo includes assets, departments, locations, vendors, maintenance requests, work orders, PM plans, software, licenses, and parts. A persistent banner identifies Demo Mode.
+With both Supabase variables blank, the app starts with fictional data and stores the working dataset in IndexedDB in the current browser/origin. Records, audit history, read receipts and attachment data survive refresh and browser restart. The banner identifies local trial mode. All trial users have administrator walkthrough access; this is not production authentication.
 
-Demo edits, uploaded object URLs, generated work orders, notifications, and audit entries reset when the page reloads. They are not durable and are never sent to Supabase. Demo access is an administrator walkthrough; real multi-user permissions are exercised by the database tests.
+Use the same browser and URL every time (normally `http://127.0.0.1:5173`). Another browser or origin has separate storage. IndexedDB transactions compare snapshot revisions and retry concurrent changes across tabs, including HTTP LAN origins without Web Locks; a failed transaction does not commit records or audit history. BroadcastChannel refreshes other tabs after a successful change. Private browsing and clearing site data can remove the local dataset. Export backups from **ข้อมูลบนเครื่อง / สำรองข้อมูล**; restore and reset require confirmation and download the current backup before replacing data. Local JSON backups include attachment bytes and are for restoring the local trial; they are not Supabase SQL dumps.
+
+Double-click **เริ่มใช้งาน CM Asset 360.cmd** to build and serve the production bundle on loopback. Alternatively run `npm run build` followed by `npm run local`. The launcher window must stay open while using the app. See **ทดลองใช้งานบนเครื่อง.md** for Thai instructions. The standalone server has SPA fallback and binds only to 127.0.0.1. Stop any existing Vite server before starting it on port 5173.
+
+`npm run test:local` uses a disposable, separate Edge profile to check browser restart, durable files, simultaneous writes from two tabs, backup/restore/reset, invalid backups, failed storage writes, and mobile layout. It does not touch the user's browser data. Real multi-user permissions are exercised by the database tests, with hosted Auth/Storage verification still needed before production.
 
 ## Operational details
 

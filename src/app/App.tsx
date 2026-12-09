@@ -1,10 +1,13 @@
 import { lazy, Suspense } from 'react';
-import { Navigate, Route, Routes } from 'react-router-dom';
+import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useAuth } from './auth';
 import Layout from './Layout';
 import { modules, byKey } from '../lib/modules';
 import { LoadingSkeleton } from '../components/ui';
+
 const Warranty = lazy(() => import('../pages/Warranty'));
+const Depreciation = lazy(() => import('../pages/Depreciation'));
+const LocalData = lazy(() => import('../pages/LocalData'));
 const History = lazy(() => import('../pages/History'));
 const Login = lazy(() => import('../pages/Login'));
 const Dashboard = lazy(() => import('../pages/Dashboard'));
@@ -12,14 +15,25 @@ const Records = lazy(() => import('../pages/Records'));
 const Detail = lazy(() => import('../pages/Detail'));
 const Calendar = lazy(() => import('../pages/Calendar'));
 const Import = lazy(() => import('../pages/Import'));
+const Stocktake = lazy(() => import('../pages/Stocktake'));
+const LanDiscovery = lazy(() => import('../pages/LanDiscovery'));
+const Monitor = lazy(() => import('../pages/Monitor'));
 const Notifications = lazy(() => import('../pages/Notifications'));
 const Reports = lazy(() => import('../pages/Tools').then((m) => ({ default: m.Reports })));
 const Labels = lazy(() => import('../pages/Tools').then((m) => ({ default: m.Labels })));
 const MasterData = lazy(() => import('../pages/Tools').then((m) => ({ default: m.MasterData })));
+
 function Protected() {
   const { user, loading } = useAuth();
-  return loading ? <LoadingSkeleton /> : user ? <Layout /> : <Navigate to="/login" replace />;
+  const location = useLocation();
+  if (loading) return <LoadingSkeleton />;
+  if (!user) {
+    const from = location.pathname + location.search;
+    return <Navigate to="/login" replace state={from && from !== '/' ? { from } : undefined} />;
+  }
+  return <Layout />;
 }
+
 export default function App() {
   return (
     <Suspense fallback={<LoadingSkeleton />}>
@@ -33,7 +47,15 @@ export default function App() {
             <Route key={m.key} path={m.path}>
               <Route
                 index
-                element={m.key === 'warranties' ? <Warranty /> : <Records key={m.key} module={m} />}
+                element={
+                  m.key === 'warranties' ? (
+                    <Warranty />
+                  ) : m.key === 'depreciation_records' ? (
+                    <Depreciation />
+                  ) : (
+                    <Records key={m.key} module={m} />
+                  )
+                }
               />
               <Route path="new" element={<Records key={m.key + 'new'} module={m} initialNew />} />
               <Route path=":id" element={<Detail key={m.key + 'detail'} module={m} />} />
@@ -50,7 +72,7 @@ export default function App() {
             element={
               <Records
                 key="it-assets"
-                module={{ ...byKey.assets, title: 'IT Assets' }}
+                module={{ ...byKey.assets, title: 'ทรัพย์สินไอที' }}
                 fixedFilters={{ __it: 'true' }}
               />
             }
@@ -60,22 +82,29 @@ export default function App() {
             element={
               <Records
                 key="low-stock"
-                module={{ ...byKey.spare_parts, title: 'Low Stock' }}
+                module={{ ...byKey.spare_parts, title: 'สต็อกต่ำ' }}
                 fixedFilters={{ __low_stock: 'true' }}
               />
             }
           />
           <Route path="/asset-import" element={<Import />} />
+          <Route path="/stocktake" element={<Stocktake />} />
+          <Route path="/lan-discovery" element={<LanDiscovery />} />
+          <Route path="/monitor" element={<Monitor />} />
           <Route path="/reports" element={<Reports />} />
           <Route path="/qr" element={<Labels />} />
           <Route path="/notifications" element={<Notifications />} />
           <Route path="/admin/master-data" element={<MasterData />} />
+          <Route path="/local-data" element={<LocalData />} />
           <Route
             path="*"
             element={
-              <div>
-                <h1>Page not found</h1>
-                <a href="/dashboard">Return to dashboard</a>
+              <div className="panel padded empty">
+                <h1>ไม่พบหน้าที่ต้องการ</h1>
+                <p className="muted">ลิงก์อาจไม่ถูกต้องหรือถูกย้ายไปแล้ว</p>
+                <Link className="button primary" to="/dashboard">
+                  กลับไปแดชบอร์ด
+                </Link>
               </div>
             }
           />

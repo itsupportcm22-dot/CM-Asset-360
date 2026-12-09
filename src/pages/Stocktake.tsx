@@ -1,0 +1,615 @@
+import { useMemo, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
+import {
+  ClipboardCheck,
+  QrCode,
+  Plus,
+  Download,
+  CheckCircle2,
+  AlertTriangle,
+  XCircle,
+  Lock,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { all, audit, list, localToday, save, saveMany, updateMany } from '../services/data';
+import { useAuth } from '../app/auth';
+import { can, friendlyError } from '../lib/permissions';
+import {
+  ConfirmDialog,
+  EmptyState,
+  ErrorState,
+  LoadingSkeleton,
+  MetricCard,
+  Modal,
+  PageHeader,
+  StatusBadge,
+} from '../components/ui';
+import { ReferenceSelect } from '../components/RecordForm';
+import { Scanner } from '../components/Scanner';
+import { formatDate, t } from '../lib/locale';
+import type { Row } from '../types/domain';
+
+export default function Stocktake() {
+  const { grants, user } = useAuth();
+  const qc = useQueryClient();
+
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [sessionName, setSessionName] = useState('');
+  const [scopeSite, setScopeSite] = useState('');
+  const [scopeDept, setScopeDept] = useState('');
+  const [scopeLocation, setScopeLocation] = useState('');
+  const [scanModal, setScanModal] = useState(false);
+  const [quickScan, setQuickScan] = useState('');
+  const quickScanRef = useRef<HTMLInputElement>(null);
+  const [filterStatus, setFilterStatus] = useState('');
+  const [finalizeOpen, setFinalizeOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const canView = can(grants, 'stocktake_sessions', 'view') || can(grants, 'assets', 'view');
+  const canCreate = can(grants, 'stocktake_sessions', 'create') || can(grants, 'assets', 'update');
+  const canUpdate = can(grants, 'stocktake_items', 'update') || can(grants, 'assets', 'update');
+  const canExport = can(grants, 'stocktake_items', 'export') || can(grants, 'assets', 'export');
+
+  const sessionsQuery = useQuery({
+    queryKey: ['stocktake-sessions'],
+    enabled: canView,
+    queryFn: () => list('stocktake_sessions', { size: 100 }),
+  });
+
+  const activeSession = useMemo(
+    () =>
+      sessionsQuery.data?.rows.find((s) => s.id === activeSessionId) ??
+      sessionsQuery.data?.rows[0] ??
+      null,
+    [sessionsQuery.data, activeSessionId],
+  );
+
+  const itemsQuery = useQuery({
+    queryKey: ['stocktake-items', activeSession?.id],
+    enabled: Boolean(activeSession?.id),
+    queryFn: async () => {
+      const [items, assets, locations] = await Promise.all([
+        all('stocktake_items', { filters: { session_id: activeSession!.id } }),
+        all('assets'),
+        all('locations'),
+      ]);
+      const assetMap = Object.fromEntries(assets.map((a) => [a.id, a]));
+      const locMap = Object.fromEntries(locations.map((l) => [l.id, String(l.name)]));
+      return { items, assetMap, locMap };
+    },
+  });
+
+  if (!canView) return <EmptyState text="คุณไม่มีสิทธิ์เข้าถึงระบบตรวจนับทรัพย์สิน" />;
+
+  async function createSession(e: React.FormEvent) {
+    e.preventDefault();
+    if (!sessionName.trim()) {
+      toast.error('กรุณาระบุชื่อรอบตรวจนับ');
+      return;
+    }
+    setBusy(true);
+    try {
+      const filters: Record<string, string> = {};
+      if (scopeSite) filters.site_id = scopeSite;
+      if (scopeDept) filters.department_id = scopeDept;
+      if (scopeLocation) filters.location_id = scopeLocation;
+      const targetAssets = (await all('assets', { filters })).filter(
+        (a) => !['disposed', 'retired'].includes(String(a.status)),
+      );
+      if (!targetAssets.length) {
+        toast.error('ไม่พบทรัพย์สินที่ยังใช้งานอยู่ในขอบเขตที่เลือก');
+        setBusy(false);
+        return;
+      }
+
+      const session = await save('stocktake_sessions', {
+        name: sessionName.trim(),
+        site_id: scopeSite || null,
+        department_id: scopeDept || null,
+        location_id: scopeLocation || null,
+        status: 'Open',
+        started_at: new Date().toISOString(),
+      });
+
+      await saveMany(
+        'stocktake_items',
+        targetAssets.map((asset) => ({
+          session_id: session.id,
+          asset_id: asset.id,
+          expected_location_id: asset.location_id ?? null,
+          status: 'Pending',
+        })),
+      );
+
+      setActiveSessionId(session.id);
+      setCreateOpen(false);
+      setSessionName('');
+      setScopeSite('');
+      setScopeDept('');
+      setScopeLocation('');
+      void qc.invalidateQueries();
+      toast.success(`สร้างรอบตรวจนับแล้ว (${targetAssets.length} รายการ)`);
+    } catch (err) {
+      toast.error(friendlyError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function markItem(
+    item: Row,
+    status: 'Found' | 'Misplaced' | 'Missing',
+    notes?: string,
+  ) {
+    setBusy(true);
+    try {
+      await save(
+        'stocktake_items',
+        {
+          status,
+          scanned_at: new Date().toISOString(),
+          scanned_by: user?.id ?? null,
+          found_location_id: status === 'Found' ? (item.expected_location_id ?? null) : null,
+          ...(notes ? { notes } : {}),
+        },
+        item.id,
+      );
+      void qc.invalidateQueries({ queryKey: ['stocktake-items'] });
+    } catch (err) {
+      toast.error(friendlyError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleScannedAssetId(assetIdOrCode: string): Promise<boolean> {
+    if (!activeSession || activeSession.status === 'Completed' || !itemsQuery.data) return false;
+    const raw = assetIdOrCode.trim();
+    if (!raw) return false;
+    const lower = raw.toLowerCase();
+    const { items, assetMap } = itemsQuery.data;
+
+    // Match by asset_id, asset code, barcode, asset_tag, or serial number.
+    const matchedItem = items.find((item) => {
+      const asset = assetMap[String(item.asset_id)];
+      if (!asset) return false;
+      return [asset.id, asset.code, asset.barcode, asset.asset_tag, asset.serial_number].some(
+        (v) => v && String(v).toLowerCase() === lower,
+      );
+    });
+
+    if (matchedItem) {
+      const asset = assetMap[String(matchedItem.asset_id)];
+      if (matchedItem.status === 'Misplaced') {
+        toast.info(`รายการนี้บันทึกเป็นพบผิดสถานที่ไว้แล้ว: ${asset?.code} · ${asset?.name}`);
+        return true;
+      }
+      await markItem(matchedItem, 'Found');
+      toast.success(`ตรวจพบแล้ว: ${asset?.code} · ${asset?.name}`);
+      return true;
+    }
+
+    // Asset exists in system but outside this session's scope -> record as Misplaced!
+    const outsideAsset = Object.values(assetMap).find((asset) =>
+      [asset.id, asset.code, asset.barcode, asset.asset_tag, asset.serial_number].some(
+        (v) => v && String(v).toLowerCase() === lower,
+      ),
+    );
+    if (outsideAsset) {
+      const existingOutside = items.find((item) => item.asset_id === outsideAsset.id);
+      if (existingOutside) {
+        toast.info(`รายการนี้ถูกบันทึกไว้ในรอบนี้แล้ว: ${outsideAsset.code} · ${outsideAsset.name}`);
+        return true;
+      }
+      setBusy(true);
+      try {
+        await save('stocktake_items', {
+          session_id: activeSession.id,
+          asset_id: outsideAsset.id,
+          expected_location_id: outsideAsset.location_id ?? null,
+          found_location_id: activeSession.location_id ?? null,
+          status: 'Misplaced',
+          scanned_at: new Date().toISOString(),
+          scanned_by: user?.id ?? null,
+          notes: 'พบนอกขอบเขตสถานที่ที่กำหนดไว้ในทะเบียน',
+        });
+        await qc.invalidateQueries({ queryKey: ['stocktake-items'] });
+        toast.warning(`พบทรัพย์สินผิดสถานที่: ${outsideAsset.code} · ${outsideAsset.name}`);
+        return true;
+      } catch (err) {
+        toast.error(friendlyError(err));
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    toast.error(`ไม่พบทรัพย์สิน "${raw}" ในทะเบียนระบบ`);
+    return false;
+  }
+
+  async function finalizeSession() {
+    if (!activeSession || !itemsQuery.data) return;
+    setBusy(true);
+    try {
+      const pendingIds = itemsQuery.data.items
+        .filter((i) => i.status === 'Pending')
+        .map((i) => i.id);
+      if (pendingIds.length) {
+        await updateMany('stocktake_items', pendingIds, { status: 'Missing' });
+      }
+      await save(
+        'stocktake_sessions',
+        { status: 'Completed', completed_at: new Date().toISOString() },
+        activeSession.id,
+      );
+      setFinalizeOpen(false);
+      void qc.invalidateQueries();
+      toast.success('ปิดรอบตรวจนับทรัพย์สินเรียบร้อยแล้ว');
+    } catch (err) {
+      toast.error(friendlyError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function exportAuditExcel() {
+    if (!activeSession || !itemsQuery.data || !canExport) return;
+    setBusy(true);
+    try {
+      const { items, assetMap, locMap } = itemsQuery.data;
+      const rows = items.map((item) => {
+        const asset = assetMap[String(item.asset_id)];
+        return {
+          รหัสรอบตรวจนับ: activeSession.code ?? '',
+          รหัสทรัพย์สิน: asset?.code ?? '',
+          ชื่อทรัพย์สิน: asset?.name ?? '',
+          หมายเลขเครื่อง: asset?.serial_number ?? '',
+          สถานที่ตามทะเบียน: locMap[String(item.expected_location_id ?? '')] ?? '—',
+          ผลการตรวจนับ: item.status === 'Pending' ? 'รอตรวจนับ' : t(String(item.status)),
+          เวลาที่ตรวจพบ: item.scanned_at ? formatDate(item.scanned_at, true) : '—',
+          หมายเหตุ: item.notes ?? '',
+        };
+      });
+      await audit('stocktake_sessions', 'EXPORT', activeSession.id);
+      const XLSX = await import('xlsx');
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'ผลตรวจนับ');
+      XLSX.writeFile(wb, `stocktake-${activeSession.code ?? localToday()}.xlsx`);
+      toast.success('ส่งออกรายงานตรวจนับแล้ว');
+    } catch (err) {
+      toast.error(friendlyError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const items = itemsQuery.data?.items ?? [];
+  const counts = {
+    total: items.length,
+    found: items.filter((i) => i.status === 'Found').length,
+    misplaced: items.filter((i) => i.status === 'Misplaced').length,
+    pending: items.filter((i) => i.status === 'Pending').length,
+    missing: items.filter((i) => i.status === 'Missing').length,
+  };
+  const checkedCount = counts.found + counts.misplaced + counts.missing;
+  const visibleItems = items.filter((i) => !filterStatus || i.status === filterStatus);
+
+  return (
+    <>
+      <PageHeader
+        title="ตรวจนับทรัพย์สิน (Stocktake)"
+        description="สร้างรอบตรวจนับ สแกน QR/บาร์โค้ดหน้างาน ตรวจสอบทรัพย์สินผิดสถานที่หรือสูญหาย และส่งออกรายงานบัญชี"
+        breadcrumbs={[{ label: 'จัดการทรัพย์สิน' }, { label: 'ตรวจนับทรัพย์สิน' }]}
+      >
+        {activeSession && canExport && (
+          <button type="button" disabled={busy} onClick={() => void exportAuditExcel()}>
+            <Download size={16} />
+            ส่งออกรายงานตรวจนับ
+          </button>
+        )}
+        {canCreate && (
+          <button type="button" className="primary" onClick={() => setCreateOpen(true)}>
+            <Plus size={17} />
+            เริ่มรอบตรวจนับใหม่
+          </button>
+        )}
+      </PageHeader>
+
+      {sessionsQuery.isLoading ? (
+        <LoadingSkeleton />
+      ) : sessionsQuery.isError ? (
+        <ErrorState retry={() => void sessionsQuery.refetch()} />
+      ) : !sessionsQuery.data?.rows.length ? (
+        <section className="panel padded">
+          <EmptyState text="ยังไม่มีรอบตรวจนับทรัพย์สิน กดปุ่ม 'เริ่มรอบตรวจนับใหม่' เพื่อเริ่มต้น" />
+        </section>
+      ) : (
+        <>
+          <section className="panel padded" style={{ marginBottom: 18 }}>
+            <div className="section-heading" style={{ marginBottom: 0 }}>
+              <label style={{ maxWidth: 420, width: '100%' }}>
+                <span>เลือกรอบตรวจนับ</span>
+                <select
+                  value={activeSession?.id ?? ''}
+                  onChange={(e) => setActiveSessionId(e.target.value)}
+                >
+                  {sessionsQuery.data.rows.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.code} · {s.name} ({t(String(s.status))})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {activeSession && (
+                <div className="actions">
+                  <StatusBadge value={activeSession.status} />
+                  {activeSession.status === 'Open' && canUpdate && (
+                    <>
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={() => setScanModal(true)}
+                      >
+                        <QrCode size={16} />
+                        เปิดกล้องสแกน
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setFinalizeOpen(true)}
+                      >
+                        <Lock size={15} />
+                        ปิดรอบตรวจนับ
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
+
+          {activeSession && (
+            <>
+              <div className="metrics">
+                <MetricCard
+                  label="เป้าหมายทั้งหมด"
+                  value={counts.total}
+                  icon={<ClipboardCheck size={18} />}
+                />
+                <MetricCard
+                  label="พบตรงตำแหน่ง"
+                  value={counts.found}
+                  icon={<CheckCircle2 size={18} />}
+                />
+                <MetricCard
+                  label="พบผิดสถานที่"
+                  value={counts.misplaced}
+                  tone={counts.misplaced > 0 ? 'warn' : 'default'}
+                  icon={<AlertTriangle size={18} />}
+                />
+                <MetricCard
+                  label="รอตรวจนับ"
+                  value={counts.pending}
+                  tone={counts.pending > 0 ? 'warn' : 'default'}
+                />
+                <MetricCard
+                  label="ไม่พบ / ขาดบัญชี"
+                  value={counts.missing}
+                  tone={counts.missing > 0 ? 'danger' : 'default'}
+                  icon={<XCircle size={18} />}
+                />
+              </div>
+
+              <section className="panel">
+                <div className="table-toolbar" style={{ flexWrap: 'wrap' }}>
+                  {activeSession.status === 'Open' && canUpdate && (
+                    <form
+                      style={{ display: 'flex', gap: 8, flex: 1, minWidth: 260 }}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleScannedAssetId(quickScan).then((ok) => {
+                          if (ok) setQuickScan('');
+                          quickScanRef.current?.focus();
+                        });
+                      }}
+                    >
+                      <input
+                        ref={quickScanRef}
+                        aria-label="รหัสทรัพย์สินสำหรับสแกนตรวจนับ"
+                        placeholder="ยิงปืนบาร์โค้ด USB หรือพิมพ์รหัสทรัพย์สิน เช่น AST-000001 แล้วกด Enter…"
+                        value={quickScan}
+                        disabled={busy}
+                        onChange={(e) => setQuickScan(e.target.value)}
+                      />
+                      <button className="primary" disabled={busy || !quickScan.trim()}>
+                        ตรวจพบ
+                      </button>
+                    </form>
+                  )}
+                  <select
+                    aria-label="กรองตามผลตรวจนับ"
+                    style={{ width: 200 }}
+                    value={filterStatus}
+                    onChange={(e) => setFilterStatus(e.target.value)}
+                  >
+                    <option value="">ทุกสถานะ ({counts.total})</option>
+                    <option value="Pending">รอตรวจนับ ({counts.pending})</option>
+                    <option value="Found">พบตรงตำแหน่ง ({counts.found})</option>
+                    <option value="Misplaced">พบผิดสถานที่ ({counts.misplaced})</option>
+                    <option value="Missing">ไม่พบ / ขาดบัญชี ({counts.missing})</option>
+                  </select>
+                </div>
+
+                {counts.total > 0 && (
+                  <div style={{ padding: '0 20px' }}>
+                    <div
+                      className="progress-track"
+                      role="progressbar"
+                      aria-label="ความคืบหน้าการตรวจนับทรัพย์สิน"
+                      aria-valuenow={Math.round((checkedCount / counts.total) * 100)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div
+                        className="progress-fill"
+                        style={{ width: `${Math.round((checkedCount / counts.total) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {itemsQuery.isLoading ? (
+                  <LoadingSkeleton />
+                ) : itemsQuery.isError ? (
+                  <ErrorState retry={() => void itemsQuery.refetch()} />
+                ) : !visibleItems.length ? (
+                  <EmptyState text="ไม่มีรายการในสถานะนี้" />
+                ) : (
+                  <div className="table-scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>ทรัพย์สิน</th>
+                          <th>สถานที่ตามทะเบียน</th>
+                          <th>ผลตรวจนับ</th>
+                          <th>เวลาตรวจ</th>
+                          <th>การดำเนินการ</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {visibleItems.map((item) => {
+                          const asset = itemsQuery.data?.assetMap[String(item.asset_id)];
+                          return (
+                            <tr key={item.id}>
+                              <td>
+                                <Link className="record-link" to={'/assets/' + item.asset_id}>
+                                  {asset?.code ?? item.asset_id} · {asset?.name ?? '—'}
+                                </Link>
+                              </td>
+                              <td>
+                                {itemsQuery.data?.locMap[String(item.expected_location_id ?? '')] ??
+                                  '—'}
+                              </td>
+                              <td>
+                                <StatusBadge
+                                  value={item.status === 'Pending' ? 'Audit Pending' : item.status}
+                                />
+                              </td>
+                              <td>{formatDate(item.scanned_at, true)}</td>
+                              <td>
+                                {activeSession.status === 'Open' && canUpdate ? (
+                                  <div className="actions">
+                                    <button
+                                      type="button"
+                                      disabled={busy || item.status === 'Found'}
+                                      onClick={() => void markItem(item, 'Found')}
+                                    >
+                                      พบแล้ว
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busy || item.status === 'Misplaced'}
+                                      onClick={() =>
+                                        void markItem(item, 'Misplaced', 'พบผิดสถานที่ระหว่างตรวจนับ')
+                                      }
+                                    >
+                                      ผิดสถานที่
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busy || item.status === 'Missing'}
+                                      onClick={() => void markItem(item, 'Missing')}
+                                    >
+                                      ไม่พบ
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="muted">{item.notes ?? '—'}</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+        </>
+      )}
+
+      {createOpen && (
+        <Modal title="เริ่มรอบตรวจนับทรัพย์สินใหม่" onClose={() => setCreateOpen(false)} busy={busy}>
+          <form onSubmit={(e) => void createSession(e)}>
+            <div className="form-grid">
+              <label className="full">
+                ชื่อรอบตรวจนับ <span className="required">*</span>
+                <input
+                  required
+                  placeholder="เช่น ตรวจนับทรัพย์สินประจำปี 2569 · อาคารสำนักงานหลัก"
+                  value={sessionName}
+                  onChange={(e) => setSessionName(e.target.value)}
+                />
+              </label>
+              <label>
+                ขอบเขตสาขา (เว้นว่างเพื่อตรวจทุกสาขา)
+                <ReferenceSelect
+                  field={{ key: 'site_id', label: 'สาขา', ref: 'sites' }}
+                  value={scopeSite}
+                  onChange={setScopeSite}
+                />
+              </label>
+              <label>
+                ขอบเขตแผนก (ไม่บังคับ)
+                <ReferenceSelect
+                  field={{ key: 'department_id', label: 'แผนก', ref: 'departments' }}
+                  value={scopeDept}
+                  onChange={setScopeDept}
+                />
+              </label>
+              <label className="full">
+                ขอบเขตสถานที่ (ไม่บังคับ)
+                <ReferenceSelect
+                  field={{ key: 'location_id', label: 'สถานที่', ref: 'locations' }}
+                  value={scopeLocation}
+                  onChange={setScopeLocation}
+                />
+              </label>
+            </div>
+            <div className="form-actions">
+              <button type="button" disabled={busy} onClick={() => setCreateOpen(false)}>
+                ยกเลิก
+              </button>
+              <button className="primary" disabled={busy}>
+                {busy ? 'กำลังสร้างรายการ…' : 'เริ่มตรวจนับ'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {scanModal && (
+        <Scanner
+          continuous
+          onClose={() => setScanModal(false)}
+          onDetectAssetId={(id) => void handleScannedAssetId(id)}
+        />
+      )}
+
+      {finalizeOpen && (
+        <ConfirmDialog
+          title="ยืนยันปิดรอบตรวจนับทรัพย์สิน?"
+          message={`รายการที่ยังรอตรวจนับอีก ${counts.pending} รายการจะถูกบันทึกเป็น "ไม่พบ / ขาดบัญชี" และไม่สามารถแก้ไขรอบตรวจนับนี้ได้อีก`}
+          busy={busy}
+          onClose={() => setFinalizeOpen(false)}
+          onConfirm={() => void finalizeSession()}
+        />
+      )}
+    </>
+  );
+}

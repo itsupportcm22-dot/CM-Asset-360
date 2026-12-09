@@ -1,18 +1,24 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Plus,
   Download,
   Search,
+  ArrowUp,
+  ArrowDown,
   ArrowUpDown,
   Pencil,
+  PanelRightOpen,
   Trash2,
   SlidersHorizontal,
+  QrCode,
+  RotateCcw,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Module, Row, Value } from '../types/domain';
-import { list, save, remove, all, audit } from '../services/data';
+import { list, save, saveLocalUser, remove, all, audit, localToday, getMany } from '../services/data';
 import { can, friendlyError } from '../lib/permissions';
 import { useAuth } from '../app/auth';
 import {
@@ -22,102 +28,315 @@ import {
   ErrorState,
   LoadingSkeleton,
   ConfirmDialog,
+  Modal,
 } from '../components/ui';
 import { RecordForm } from '../components/RecordForm';
+import { QuickViewDrawer } from '../components/QuickViewDrawer';
 import { depreciation, sla } from '../lib/validation';
 import { money } from '../lib/theme';
 import { useLabels } from '../services/labels';
+import { displayValue, fieldLabel, localizeExportRows, t } from '../lib/locale';
+import { isDemo } from '../lib/supabase';
+import AccessEditor from './AccessEditor';
+
+const moduleDescriptions: Record<string, string> = {
+  assets: 'ทะเบียนทรัพย์สินกลาง ติดตามสถานะ ที่ตั้ง ผู้ครอบครอง และประวัติการใช้งานครบวงจร',
+  asset_assignments: 'บันทึกการมอบหมาย ยืม และรับคืนทรัพย์สินจากพนักงานหรือแผนก',
+  asset_movements: 'ติดตามการโอนย้าย เปลี่ยนสถานที่ และส่งซ่อมภายนอกของทรัพย์สิน',
+  maintenance_requests: 'รับแจ้งปัญหาอุปกรณ์ ติดตามความเร่งด่วน และเชื่อมต่อไปยังใบงานซ่อม',
+  work_orders: 'วางแผน มอบหมายช่าง ติดตามเวลา SLA บันทึกค่าใช้จ่าย และตรวจรับงานซ่อม',
+  pm_plans: 'กำหนดรอบบำรุงรักษาเชิงป้องกันและสร้างใบงานซ่อมอัตโนมัติตามกำหนด',
+  spare_parts: 'ควบคุมจำนวนคงเหลือ จุดสั่งซื้อ และต้นทุนเฉลี่ยของอะไหล่ในคลัง',
+  inventory_transactions: 'ประวัติการรับเข้า เบิกออก คืนเข้าคลัง และปรับยอดสต็อกอะไหล่',
+  software: 'ทะเบียนซอฟต์แวร์และแอปพลิเคชันที่ใช้งานภายในองค์กร',
+  software_installations: 'รายการติดตั้งซอฟต์แวร์บนอุปกรณ์แต่ละเครื่อง',
+  software_licenses: 'บริหารจำนวนสิทธิ์ใช้งานซอฟต์แวร์ วันหมดอายุ และโควตาคงเหลือ',
+  license_allocations: 'การจัดสรรสิทธิ์ใช้งานซอฟต์แวร์ให้พนักงานหรือเครื่องคอมพิวเตอร์',
+  vendors: 'ทะเบียนผู้ขาย ผู้รับเหมา และผู้ให้บริการซ่อมบำรุง',
+  contracts: 'ติดตามสัญญาบริการ มูลค่าสัญญา และแจ้งเตือนก่อนวันหมดอายุ',
+  purchase_records: 'บันทึกใบสั่งซื้อ ใบแจ้งหนี้ และต้นทุนการจัดซื้อทรัพย์สิน',
+  depreciation_records: 'ประมาณการค่าเสื่อมราคาแบบเส้นตรงและมูลค่าตามบัญชีคงเหลือ',
+  asset_disposals: 'จัดการคำขอจำหน่าย เลิกใช้งาน และขั้นตอนอนุมัติอย่างมีประวัติตรวจสอบ',
+  profiles: 'จัดการข้อมูลผู้ใช้งานและกำหนดบทบาทสิทธิ์การเข้าถึงระบบ',
+  roles: 'กำหนดบทบาทและสิทธิ์การเข้าถึงแยกตามหมวดงานและการดำเนินการ',
+  system_settings: 'ตั้งค่าพารามิเตอร์ระบบ เช่น จำนวนวันแจ้งเตือนประกันและสิทธิ์ใช้งานล่วงหน้า',
+  audit_logs: 'บันทึกประวัติการเปลี่ยนแปลงและการใช้งานทั้งหมดเพื่อการตรวจสอบย้อนหลัง',
+};
+
 export async function exportRows(module: Module, filters: Parameters<typeof list>[1]) {
-  const rows = (await all(module.key, filters)).map((r) =>
-    module.key === 'depreciation_records'
-      ? {
-          ...r,
-          annual_depreciation: depreciation(r).annual,
-          accumulated_depreciation: depreciation(r).accumulated,
-          book_value: depreciation(r).book,
-          remaining_years: depreciation(r).remaining,
+  const rawRows = await all(module.key, filters);
+  // Resolve FK references into human-readable names so Excel reports are immediately usable by staff.
+  const refFields = module.fields.filter((f) => f.ref);
+  const labelMaps: Record<string, Record<string, string>> = {};
+  const uniqueRefs = [...new Set(refFields.map((f) => f.ref!))];
+  await Promise.all(
+    uniqueRefs.map(async (ref) => {
+      const ids = new Set<string>();
+      for (const f of refFields.filter((field) => field.ref === ref)) {
+        for (const r of rawRows) {
+          const v = r[f.key];
+          if (v && typeof v === 'string') ids.add(v);
         }
-      : module.key === 'purchase_records'
-        ? { ...r, total_amount: Number(r.quantity) * Number(r.unit_price) }
-        : r,
+      }
+      if (!ids.size) return;
+      const fetched = await getMany(ref, [...ids]);
+      labelMaps[ref] = Object.fromEntries(
+        fetched.map((row) => [
+          row.id,
+          row.code && row.name
+            ? `${row.code} · ${row.name}`
+            : String(row.name ?? row.code ?? row.id),
+        ]),
+      );
+    }),
   );
+
+  const rows = rawRows.map((r) => {
+    const resolved: Record<string, unknown> = { ...r };
+    for (const f of refFields) {
+      const val = r[f.key];
+      if (val && typeof val === 'string' && labelMaps[f.ref!]?.[val]) {
+        resolved[f.key] = labelMaps[f.ref!][val];
+      }
+    }
+    if (module.key === 'depreciation_records') {
+      const dep = depreciation(r);
+      return {
+        ...resolved,
+        annual_depreciation: Math.round(dep.annual * 100) / 100,
+        accumulated_depreciation: Math.round(dep.accumulated * 100) / 100,
+        book_value: Math.round(dep.book * 100) / 100,
+        remaining_years: Math.round(dep.remaining * 100) / 100,
+      };
+    }
+    if (module.key === 'purchase_records') {
+      return { ...resolved, total_amount: Number(r.quantity) * Number(r.unit_price) };
+    }
+    return resolved;
+  });
   await audit(module.key, 'EXPORT');
   const XLSX = await import('xlsx');
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Records');
-  XLSX.writeFile(wb, module.key + '-' + new Date().toISOString().slice(0, 10) + '.xlsx');
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(localizeExportRows(rows, module.fields, module.key)),
+    'ข้อมูล',
+  );
+  XLSX.writeFile(wb, module.key + '-' + localToday() + '.xlsx');
 }
+
+function loadSavedColumns(moduleKey: string, fallback: string[]): string[] {
+  try {
+    const raw = localStorage.getItem('cm-asset-360-cols:' + moduleKey);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed.map(String) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+const emptyFilters: Record<string, string> = {};
+
 export default function Records({
   module,
   initialNew = false,
-  fixedFilters = {},
+  fixedFilters = emptyFilters,
+  embedded = false,
 }: {
   module: Module;
   initialNew?: boolean;
   fixedFilters?: Record<string, string>;
+  embedded?: boolean;
 }) {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { grants } = useAuth();
   const qc = useQueryClient();
-  const [search, setSearch] = useState(''),
-    [page, setPage] = useState(0),
-    [sort, setSort] = useState('created_at'),
-    [ascending, setAscending] = useState(false),
-    [filters, setFilters] = useState<Record<string, string>>(fixedFilters),
-    [columns, setColumns] = useState(module.columns),
-    [showColumns, setShowColumns] = useState(false),
-    [editing, setEditing] = useState<Row | undefined>(),
-    [open, setOpen] = useState(initialNew),
-    [pending, setPending] = useState<{
-      values: Record<string, Value | undefined>;
-      id?: string;
-    } | null>(null),
-    [deleting, setDeleting] = useState<Row | null>(null),
-    [exporting, setExporting] = useState(false);
-  const options = { search, page, sort, ascending, filters };
+
+  const parseFiltersFromParams = (params: URLSearchParams) => {
+    const next: Record<string, string> = { ...fixedFilters };
+    if (!embedded) {
+      for (const [k, v] of params.entries()) {
+        if (!['q', 'page', 'size', 'sort', 'dir'].includes(k) && v) next[k] = v;
+      }
+    }
+    return next;
+  };
+
+  const canCreate =
+    (!module.noCreate || (isDemo && module.key === 'profiles')) &&
+    can(grants, module.key, 'create');
+
+  const [search, setSearch] = useState(() => (embedded ? '' : (searchParams.get('q') ?? '')));
+  const [debouncedSearch, setDebouncedSearch] = useState(search);
+  const [page, setPage] = useState(() =>
+    embedded ? 0 : Math.max(0, Number(searchParams.get('page') ?? 0) || 0),
+  );
+  const [pageSize, setPageSize] = useState(() => {
+    if (embedded) return 20;
+    const raw = Number(searchParams.get('size') ?? 20);
+    return [20, 50, 100].includes(raw) ? raw : 20;
+  });
+  const [sort, setSort] = useState(() =>
+    embedded ? 'created_at' : (searchParams.get('sort') ?? 'created_at'),
+  );
+  const [ascending, setAscending] = useState(() =>
+    embedded ? false : searchParams.get('dir') === 'asc',
+  );
+  const [filters, setFilters] = useState<Record<string, string>>(() =>
+    parseFiltersFromParams(searchParams),
+  );
+  const [columns, setColumns] = useState<string[]>(() =>
+    loadSavedColumns(module.key, module.columns),
+  );
+  const [showColumns, setShowColumns] = useState(false);
+  const [editing, setEditing] = useState<Row | undefined>();
+  const [previewRow, setPreviewRow] = useState<Row | null>(null);
+  const [open, setOpen] = useState(() => initialNew && canCreate);
+  const lastWrittenParamsRef = useRef<string | null>(null);
+  const [pending, setPending] = useState<{
+    values: Record<string, Value | undefined>;
+    id?: string;
+  } | null>(null);
+  const [deleting, setDeleting] = useState<Row | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [selectedRoles, setSelectedRoles] = useState<string[]>([]);
+  const [roleEditing, setRoleEditing] = useState<Row | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search), 200);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  // Keep state synchronized when navigating via Browser Back/Forward or incoming filter links.
+  const currentParamsStr = searchParams.toString();
+  useEffect(() => {
+    if (embedded) return;
+    if (lastWrittenParamsRef.current === currentParamsStr) {
+      lastWrittenParamsRef.current = null;
+      return;
+    }
+    const nextQ = searchParams.get('q') ?? '';
+    setSearch(nextQ);
+    setDebouncedSearch(nextQ);
+    setPage(Math.max(0, Number(searchParams.get('page') ?? 0) || 0));
+    const nextSize = Number(searchParams.get('size') ?? 20);
+    setPageSize([20, 50, 100].includes(nextSize) ? nextSize : 20);
+    setSort(searchParams.get('sort') ?? 'created_at');
+    setAscending(searchParams.get('dir') === 'asc');
+    setFilters(parseFiltersFromParams(searchParams));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [embedded, currentParamsStr]);
+
+  // Persist view state in URL query params (when top-level page) so Back button & shared links retain filters.
+  useEffect(() => {
+    if (embedded) return;
+    const params = new URLSearchParams();
+    if (debouncedSearch) params.set('q', debouncedSearch);
+    if (page > 0) params.set('page', String(page));
+    if (pageSize !== 20) params.set('size', String(pageSize));
+    if (sort !== 'created_at') params.set('sort', sort);
+    if (ascending) params.set('dir', 'asc');
+    for (const [k, v] of Object.entries(filters)) {
+      if (v && fixedFilters[k] !== v) params.set(k, v);
+    }
+    const nextStr = params.toString();
+    if (nextStr !== currentParamsStr) {
+      lastWrittenParamsRef.current = nextStr;
+      setSearchParams(params, { replace: true });
+    }
+  }, [
+    embedded,
+    debouncedSearch,
+    page,
+    pageSize,
+    sort,
+    ascending,
+    filters,
+    fixedFilters,
+    currentParamsStr,
+    setSearchParams,
+  ]);
+
+  // Persist user's column customization per module.
+  useEffect(() => {
+    try {
+      localStorage.setItem('cm-asset-360-cols:' + module.key, JSON.stringify(columns));
+    } catch {
+      // Ignore storage quota errors.
+    }
+  }, [module.key, columns]);
+
+  const isUsers = module.key === 'profiles';
+  const manageRoles = can(grants, 'roles', 'manage');
+  const rolesQuery = useQuery({
+    queryKey: ['user-role-summary'],
+    enabled: isUsers && manageRoles,
+    queryFn: async () => ({ roles: await all('roles'), assignments: await all('user_roles') }),
+  });
+  const roleIdsFor = (userId: string) =>
+    rolesQuery.data?.assignments
+      .filter((assignment) => assignment.user_id === userId)
+      .map((assignment) => String(assignment.role_id)) ?? [];
+
+  const options = { search: debouncedSearch, page, size: pageSize, sort, ascending, filters };
   const query = useQuery({
-    queryKey: ['records', module.key, options],
+    queryKey: ['รายการ', module.key, options],
     queryFn: () => list(module.key, options),
     enabled: can(grants, module.key, 'view'),
   });
-  const filterFields = module.fields
-    .filter((f) =>
-      module.key === 'assets'
-        ? ['category_id', 'department_id', 'status', 'location_id', 'vendor_id'].includes(f.key)
-        : Boolean(f.options || f.ref),
-    )
-    .slice(0, 8);
-  const labels = useLabels(
-    {
+
+  const filterFields = useMemo(
+    () =>
+      module.fields
+        .filter((f) =>
+          module.key === 'assets'
+            ? ['category_id', 'department_id', 'status', 'location_id', 'vendor_id'].includes(f.key)
+            : Boolean(f.options || f.ref),
+        )
+        .slice(0, 8),
+    [module.fields, module.key],
+  );
+
+  const labelModule = useMemo(
+    () => ({
       ...module,
       fields: module.fields.filter(
         (f) => columns.includes(f.key) || filterFields.some((v) => v.key === f.key),
       ),
-    },
-    query.data?.rows ?? [],
+    }),
+    [module, columns, filterFields],
   );
+  const labels = useLabels(labelModule, query.data?.rows ?? []);
+
   const mutation = useMutation({
     mutationFn: ({ values, id }: { values: Record<string, Value | undefined>; id?: string }) =>
-      save(module.key, values, id),
+      isUsers && isDemo
+        ? saveLocalUser(values, id, manageRoles ? selectedRoles : undefined)
+        : save(module.key, values, id),
     onSuccess: () => {
       void qc.invalidateQueries();
       setOpen(false);
       setEditing(undefined);
       setPending(null);
-      toast.success('Record saved');
+      toast.success('บันทึกข้อมูลแล้ว');
       if (initialNew) navigate(module.path);
     },
     onError: (e) => toast.error(friendlyError(e)),
   });
+
   const deletion = useMutation({
     mutationFn: (id: string) => remove(module.key, id),
     onSuccess: () => {
       void qc.invalidateQueries();
       setDeleting(null);
-      toast.success('Record deleted');
+      toast.success('ลบข้อมูลแล้ว');
     },
     onError: (e) => toast.error(friendlyError(e)),
   });
+
   async function submit(values: Record<string, Value | undefined>) {
     const args = { values, id: editing?.id };
     if (
@@ -129,48 +348,103 @@ export default function Records({
     }
     await mutation.mutateAsync(args).catch(() => {});
   }
+
   if (!can(grants, module.key, 'view'))
-    return <EmptyState text="You do not have access to this module." />;
-  return (
+    return <EmptyState text="คุณไม่มีสิทธิ์เข้าถึงหมวดงานนี้" />;
+
+  const allowBulkQr = !embedded && module.key === 'assets';
+  const showActionsCol =
+    !embedded ||
+    (!module.immutable &&
+      (can(grants, module.key, 'update') ||
+        (!module.noDelete && can(grants, module.key, 'delete')))) ||
+    (isUsers && manageRoles);
+  const pageRows = query.data?.rows ?? [];
+  const allOnPageSelected =
+    allowBulkQr && pageRows.length > 0 && pageRows.every((r) => selectedIds.includes(r.id));
+
+  const warrantyLabels: Record<string, string> = {
+    active: 'ใช้งานอยู่',
+    '30': 'หมดอายุใน 30 วัน',
+    '60': 'หมดอายุใน 60 วัน',
+    '90': 'หมดอายุใน 90 วัน',
+    expired: 'หมดอายุแล้ว',
+  };
+  const activeFilterChips = Object.entries(filters)
+    .filter(([k, v]) => v && fixedFilters[k] !== v && (!k.startsWith('__') || k === '__warranty'))
+    .map(([k, v]) => {
+      if (k === '__warranty') {
+        return { key: k, label: `การรับประกัน: ${warrantyLabels[v] ?? v}` };
+      }
+      const field = module.fields.find((f) => f.key === k);
+      const valLabel = field?.ref ? (labels[k]?.[v] ?? v) : t(v);
+      return { key: k, label: `${field?.label ?? k}: ${valLabel}` };
+    });
+
+  const headerActions = (
     <>
-      <PageHeader
-        title={module.title}
-        description="Keep your operational records accurate and connected."
+      <button
+        type="button"
+        disabled={exporting || !can(grants, module.key, 'export')}
+        onClick={async () => {
+          setExporting(true);
+          try {
+            await exportRows(module, { ...options, search });
+            toast.success('ดาวน์โหลดไฟล์ส่งออกแล้ว');
+          } catch (e) {
+            toast.error(friendlyError(e));
+          } finally {
+            setExporting(false);
+          }
+        }}
       >
-        <button
-          disabled={exporting || !can(grants, module.key, 'export')}
-          onClick={async () => {
-            setExporting(true);
-            try {
-              await exportRows(module, options);
-              toast.success('Export downloaded');
-            } catch (e) {
-              toast.error(friendlyError(e));
-            } finally {
-              setExporting(false);
-            }
-          }}
-        >
-          <Download size={16} />
-          {exporting ? 'Exporting…' : 'Export'}
-        </button>
-        {!module.noCreate && can(grants, module.key, 'create') && (
+        <Download size={16} />
+        {exporting ? 'กำลังส่งออก…' : 'ส่งออก'}
+      </button>
+      {(!module.noCreate || (isDemo && module.key === 'profiles')) &&
+        can(grants, module.key, 'create') && (
           <button
+            type="button"
             className="primary"
             onClick={() => {
               setEditing(undefined);
+              setSelectedRoles([]);
               setOpen(true);
             }}
           >
             <Plus size={17} />
-            New {module.singular.toLowerCase()}
+            {'เพิ่ม' + module.singular}
           </button>
         )}
-      </PageHeader>
+    </>
+  );
+
+  return (
+    <>
+      {embedded ? (
+        <div className="section-heading">
+          <h2>{module.title}</h2>
+          <div className="actions">{headerActions}</div>
+        </div>
+      ) : (
+        <PageHeader
+          title={module.title}
+          description={
+            moduleDescriptions[module.key] ?? 'จัดการข้อมูลการปฏิบัติงานให้ถูกต้องและเชื่อมโยงกัน'
+          }
+          breadcrumbs={[
+            { label: module.group === 'Commercial' ? 'จัดซื้อและสัญญา' : t(module.group) },
+            { label: module.title },
+          ]}
+        >
+          {headerActions}
+        </PageHeader>
+      )}
       {module.key === 'profiles' && (
         <p className="notice">
-          Invite users through Supabase Authentication. Profiles are created automatically. Open a
-          user to manage role membership.
+          {isDemo
+            ? 'เพิ่มข้อมูลผู้ใช้งานสำหรับทดลองบนเครื่องได้ เปิดข้อมูลผู้ใช้เพื่อกำหนดบทบาท ข้อมูลนี้ยังไม่ใช่บัญชีเข้าสู่ระบบจริง โหมดทดลองยังใช้งานด้วยสิทธิ์ผู้ดูแลระบบ'
+            : 'เชิญผู้ใช้ผ่าน Supabase Authentication ระบบจะสร้างโปรไฟล์ให้อัตโนมัติ เปิดข้อมูลผู้ใช้เพื่อกำหนดบทบาท'}
         </p>
       )}
       <section className="panel">
@@ -178,8 +452,8 @@ export default function Records({
           <div className="search-input">
             <Search size={17} />
             <input
-              aria-label="Search records"
-              placeholder={'Search ' + module.title.toLowerCase() + '…'}
+              aria-label="ค้นหารายการ"
+              placeholder={'ค้นหา' + module.title.toLowerCase() + '…'}
               value={search}
               onChange={(e) => {
                 setSearch(e.target.value);
@@ -187,69 +461,127 @@ export default function Records({
               }}
             />
           </div>
-          <span className="muted">{query.data?.count ?? 0} records</span>
-          <button onClick={() => setShowColumns(!showColumns)}>
+          <span className="muted">{query.data?.count ?? 0} รายการ</span>
+          <button type="button" onClick={() => setShowColumns(!showColumns)}>
             <SlidersHorizontal size={16} />
-            Columns
+            คอลัมน์
           </button>
         </div>
-        <div className="filters">
-          {filterFields.map((f) => (
-            <label key={f.key}>
-              <span>{f.label}</span>
-              <select
-                value={filters[f.key] ?? ''}
-                onChange={(e) => {
-                  setFilters({ ...filters, [f.key]: e.target.value });
-                  setPage(0);
-                }}
+        {allowBulkQr && selectedIds.length > 0 && (
+          <div className="bulk-bar">
+            <strong>เลือกแล้ว {selectedIds.length} รายการ</strong>
+            <div className="actions">
+              <button
+                type="button"
+                className="primary"
+                onClick={() => navigate('/qr?ids=' + encodeURIComponent(selectedIds.join(',')))}
               >
-                <option value="">All</option>
-                {f.options?.map((o) => (
-                  <option key={o}>{o}</option>
-                ))}
-                {f.ref &&
-                  Object.entries(labels[f.key] ?? {}).map(([id, label]) => (
-                    <option key={id} value={id}>
-                      {label}
+                <QrCode size={16} />
+                พิมพ์ป้าย QR ที่เลือก
+              </button>
+              <button type="button" onClick={() => setSelectedIds([])}>
+                ยกเลิกการเลือก
+              </button>
+            </div>
+          </div>
+        )}
+        {filterFields.length > 0 && (
+          <div className="filters">
+            {filterFields.map((f) => (
+              <label key={f.key}>
+                <span>{f.label}</span>
+                <select
+                  value={filters[f.key] ?? ''}
+                  onChange={(e) => {
+                    setFilters({ ...filters, [f.key]: e.target.value });
+                    setPage(0);
+                  }}
+                >
+                  <option value="">ทั้งหมด</option>
+                  {f.options?.map((o) => (
+                    <option key={o} value={o}>
+                      {t(o)}
                     </option>
                   ))}
-              </select>
-            </label>
-          ))}
-          {module.key === 'assets' && (
-            <label>
-              <span>Warranty</span>
-              <select
-                aria-label="Warranty filter"
-                value={filters.__warranty ?? ''}
-                onChange={(e) => {
-                  setFilters({ ...filters, __warranty: e.target.value });
+                  {f.ref &&
+                    Object.entries(labels[f.key] ?? {}).map(([id, label]) => (
+                      <option key={id} value={id}>
+                        {label}
+                      </option>
+                    ))}
+                </select>
+              </label>
+            ))}
+            {module.key === 'assets' && (
+              <label>
+                <span>การรับประกัน</span>
+                <select
+                  aria-label="ตัวกรองการรับประกัน"
+                  value={filters.__warranty ?? ''}
+                  onChange={(e) => {
+                    setFilters({ ...filters, __warranty: e.target.value });
+                    setPage(0);
+                  }}
+                >
+                  <option value="">ทั้งหมด</option>
+                  <option value="active">ใช้งานอยู่</option>
+                  <option value="30">หมดอายุภายใน 30 วัน</option>
+                  <option value="60">หมดอายุภายใน 60 วัน</option>
+                  <option value="90">หมดอายุภายใน 90 วัน</option>
+                  <option value="expired">หมดอายุ</option>
+                </select>
+              </label>
+            )}
+            {activeFilterChips.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilters(fixedFilters);
                   setPage(0);
                 }}
               >
-                <option value="">All</option>
-                <option value="active">Active</option>
-                <option value="30">Expiring in 30 days</option>
-                <option value="60">Expiring in 60 days</option>
-                <option value="90">Expiring in 90 days</option>
-                <option value="expired">Expired</option>
-              </select>
-            </label>
-          )}
-          {Object.entries(filters).some(
-            ([k, v]) => (!k.startsWith('__') && v) || (k === '__warranty' && v),
-          ) && (
-            <button
-              onClick={() => {
-                setFilters(fixedFilters);
-                setPage(0);
-              }}
-            >
-              Clear filters
-            </button>
-          )}
-        </div>
+                ล้างตัวกรอง
+              </button>
+            )}
+          </div>
+        )}
+        {(activeFilterChips.length > 0 || debouncedSearch) && (
+          <div className="active-chips" aria-label="ตัวกรองที่ใช้งานอยู่">
+            {debouncedSearch && (
+              <span className="filter-chip">
+                ค้นหา: &ldquo;{debouncedSearch}&rdquo;
+                <button
+                  type="button"
+                  aria-label="ล้างคำค้นหา"
+                  onClick={() => {
+                    setSearch('');
+                    setDebouncedSearch('');
+                    setPage(0);
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            )}
+            {activeFilterChips.map((chip) => (
+              <span className="filter-chip" key={chip.key}>
+                {chip.label}
+                <button
+                  type="button"
+                  aria-label={'ลบตัวกรอง ' + chip.label}
+                  onClick={() => {
+                    const next = { ...filters };
+                    delete next[chip.key];
+                    setFilters(next);
+                    setPage(0);
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         {showColumns && (
           <div className="column-picker">
             {module.fields.map((f) => (
@@ -268,33 +600,73 @@ export default function Records({
                 {f.label}
               </label>
             ))}
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => setColumns(module.columns)}
+            >
+              <RotateCcw size={14} />
+              รีเซ็ตค่าเริ่มต้น
+            </button>
           </div>
         )}
         {query.isLoading ? (
           <LoadingSkeleton />
         ) : query.isError ? (
           <ErrorState retry={() => void query.refetch()} />
-        ) : !query.data?.rows.length ? (
+        ) : !pageRows.length ? (
           <EmptyState />
         ) : (
           <div className="table-scroll">
             <table>
               <thead>
                 <tr>
-                  {columns.map((c) => (
-                    <th key={c}>
-                      <button
-                        className="sort-button"
-                        onClick={() => {
-                          setSort(c);
-                          setAscending(sort === c ? !ascending : true);
-                        }}
-                      >
-                        {module.fields.find((f) => f.key === c)?.label ?? c.replaceAll('_', ' ')}
-                        <ArrowUpDown size={12} />
-                      </button>
+                  {allowBulkQr && (
+                    <th style={{ width: 40 }}>
+                      <input
+                        type="checkbox"
+                        aria-label="เลือกทั้งหมดในหน้านี้"
+                        checked={allOnPageSelected}
+                        onChange={() =>
+                          setSelectedIds(
+                            allOnPageSelected
+                              ? selectedIds.filter((id) => !pageRows.some((r) => r.id === id))
+                              : [...new Set([...selectedIds, ...pageRows.map((r) => r.id)])],
+                          )
+                        }
+                      />
                     </th>
-                  ))}
+                  )}
+                  {columns.map((c) => {
+                    const isSorted = sort === c;
+                    return (
+                      <th
+                        key={c}
+                        aria-sort={isSorted ? (ascending ? 'ascending' : 'descending') : 'none'}
+                      >
+                        <button
+                          type="button"
+                          className={'sort-button' + (isSorted ? ' sorted' : '')}
+                          onClick={() => {
+                            setSort(c);
+                            setAscending(isSorted ? !ascending : true);
+                            setPage(0);
+                          }}
+                        >
+                          {fieldLabel(c, module.fields)}
+                          {isSorted ? (
+                            ascending ? (
+                              <ArrowUp size={13} />
+                            ) : (
+                              <ArrowDown size={13} />
+                            )
+                          ) : (
+                            <ArrowUpDown size={12} />
+                          )}
+                        </button>
+                      </th>
+                    );
+                  })}
                   {[
                     'work_orders',
                     'depreciation_records',
@@ -302,23 +674,40 @@ export default function Records({
                     'purchase_records',
                     'software_licenses',
                     'asset_disposals',
-                  ].includes(module.key) && <th>Insight</th>}
-                  <th>Actions</th>
+                  ].includes(module.key) && <th>ข้อมูลสรุป</th>}
+                  {isUsers && <th>บทบาท</th>}
+                  {showActionsCol && <th className="col-actions">การดำเนินการ</th>}
                 </tr>
               </thead>
               <tbody>
-                {query.data.rows.map((row) => (
+                {pageRows.map((row) => (
                   <tr key={row.id}>
+                    {allowBulkQr && (
+                      <td>
+                        <input
+                          type="checkbox"
+                          aria-label={'เลือก ' + String(row.code ?? row.name)}
+                          checked={selectedIds.includes(row.id)}
+                          onChange={() =>
+                            setSelectedIds((prev) =>
+                              prev.includes(row.id)
+                                ? prev.filter((id) => id !== row.id)
+                                : [...prev, row.id],
+                            )
+                          }
+                        />
+                      </td>
+                    )}
                     {columns.map((c, i) => (
                       <td key={c}>
                         {['status', 'priority'].includes(c) ? (
                           <StatusBadge value={row[c]} />
                         ) : i === 0 ? (
                           <Link className="record-link" to={module.path + '/' + row.id}>
-                            {labels[c]?.[String(row[c])] ?? String(row[c] ?? '—')}
+                            {labels[c]?.[String(row[c])] ?? displayValue(c, row[c], module.key)}
                           </Link>
                         ) : (
-                          (labels[c]?.[String(row[c])] ?? String(row[c] ?? '—'))
+                          (labels[c]?.[String(row[c])] ?? displayValue(c, row[c], module.key))
                         )}
                       </td>
                     ))}
@@ -328,7 +717,7 @@ export default function Records({
                       </td>
                     )}
                     {module.key === 'depreciation_records' && (
-                      <td>{money(depreciation(row).book)} book value</td>
+                      <td>{money(depreciation(row).book)} มูลค่าตามบัญชี</td>
                     )}
                     {module.key === 'spare_parts' && (
                       <td>
@@ -348,40 +737,87 @@ export default function Records({
                     )}
                     {module.key === 'software_licenses' && (
                       <td>
-                        {String(row.allocated_quantity ?? 0)} allocated ·{' '}
-                        {String(row.available_quantity ?? row.purchased_quantity)} available
+                        {String(row.allocated_quantity ?? 0)} จัดสรรแล้ว ·{' '}
+                        {String(row.available_quantity ?? row.purchased_quantity)} คงเหลือ
                       </td>
                     )}
                     {module.key === 'purchase_records' && (
                       <td>{money(Number(row.quantity) * Number(row.unit_price))}</td>
                     )}
-                    <td>
-                      <div className="actions">
-                        {!module.immutable && can(grants, module.key, 'update') && (
-                          <button
-                            aria-label="Edit record"
-                            className="icon-button"
-                            onClick={() => {
-                              setEditing(row);
-                              setOpen(true);
-                            }}
-                          >
-                            <Pencil size={15} />
-                          </button>
-                        )}
-                        {!module.noDelete &&
-                          !module.immutable &&
-                          can(grants, module.key, 'delete') && (
+                    {isUsers && (
+                      <td>
+                        {!manageRoles
+                          ? 'ไม่มีสิทธิ์ดูบทบาท'
+                          : rolesQuery.isError
+                            ? 'โหลดบทบาทไม่สำเร็จ'
+                            : rolesQuery.isPending
+                              ? 'กำลังโหลด…'
+                              : roleIdsFor(row.id)
+                                  .map((roleId) => {
+                                    const role = rolesQuery.data?.roles.find((r) => r.id === roleId);
+                                    return role ? t(String(role.name)) : 'บทบาทที่ไม่พบข้อมูล';
+                                  })
+                                  .join(', ') || 'ยังไม่ได้กำหนดบทบาท'}
+                      </td>
+                    )}
+                    {showActionsCol && (
+                      <td className="col-actions">
+                        <div className="actions">
+                          {!embedded && (
                             <button
-                              aria-label="Delete record"
+                              type="button"
+                              aria-label="ดูข้อมูลด่วน"
+                              title="ดูรายละเอียดด่วน"
                               className="icon-button"
-                              onClick={() => setDeleting(row)}
+                              onClick={() => setPreviewRow(row)}
                             >
-                              <Trash2 size={15} />
+                              <PanelRightOpen size={15} />
                             </button>
                           )}
-                      </div>
-                    </td>
+                          {!module.immutable &&
+                            can(grants, module.key, 'update') &&
+                            !(
+                              module.key === 'assets' &&
+                              ['disposed', 'retired'].includes(String(row.status))
+                            ) &&
+                            !(
+                              module.key === 'work_orders' &&
+                              ['Closed', 'Cancelled'].includes(String(row.status))
+                            ) && (
+                              <button
+                                type="button"
+                                aria-label="แก้ไขรายการ"
+                                className="icon-button"
+                                disabled={isUsers && isDemo && manageRoles && !rolesQuery.data}
+                                onClick={() => {
+                                  setEditing(row);
+                                  setSelectedRoles(roleIdsFor(row.id));
+                                  setOpen(true);
+                                }}
+                              >
+                                <Pencil size={15} />
+                              </button>
+                            )}
+                          {isUsers && manageRoles && (
+                            <button type="button" onClick={() => setRoleEditing(row)}>
+                              แก้ไขบทบาท
+                            </button>
+                          )}
+                          {!module.noDelete &&
+                            !module.immutable &&
+                            can(grants, module.key, 'delete') && (
+                              <button
+                                type="button"
+                                aria-label="ลบรายการ"
+                                className="icon-button"
+                                onClick={() => setDeleting(row)}
+                              >
+                                <Trash2 size={15} />
+                              </button>
+                            )}
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -390,17 +826,34 @@ export default function Records({
         )}
         <footer className="pagination">
           <span>
-            Page {page + 1} of {Math.max(1, Math.ceil((query.data?.count ?? 0) / 20))}
+            หน้า {page + 1} จาก {Math.max(1, Math.ceil((query.data?.count ?? 0) / pageSize))}
+            {query.data?.count ? ` · ทั้งหมด ${query.data.count} รายการ` : ''}
           </span>
           <div className="actions">
-            <button disabled={page === 0} onClick={() => setPage(page - 1)}>
-              Previous
+            {!embedded && (
+              <select
+                aria-label="จำนวนรายการต่อหน้า"
+                className="page-size-select"
+                value={pageSize}
+                onChange={(e) => {
+                  setPageSize(Number(e.target.value));
+                  setPage(0);
+                }}
+              >
+                <option value={20}>20 / หน้า</option>
+                <option value={50}>50 / หน้า</option>
+                <option value={100}>100 / หน้า</option>
+              </select>
+            )}
+            <button type="button" disabled={page === 0} onClick={() => setPage(page - 1)}>
+              ก่อนหน้า
             </button>
             <button
-              disabled={(page + 1) * 20 >= (query.data?.count ?? 0)}
+              type="button"
+              disabled={(page + 1) * pageSize >= (query.data?.count ?? 0)}
               onClick={() => setPage(page + 1)}
             >
-              Next
+              ถัดไป
             </button>
           </div>
         </footer>
@@ -412,27 +865,91 @@ export default function Records({
           defaults={Object.fromEntries(
             Object.entries(fixedFilters).filter(([k]) => !k.startsWith('__')),
           )}
-          busy={mutation.isPending}
+          busy={
+            mutation.isPending ||
+            (isUsers && isDemo && manageRoles && (rolesQuery.isPending || rolesQuery.isError))
+          }
           onSubmit={submit}
           onClose={() => {
             setOpen(false);
             if (initialNew) navigate(module.path);
           }}
-        />
+        >
+          {isUsers && isDemo && manageRoles && (
+            <fieldset className="panel padded">
+              <legend>บทบาทของผู้ใช้</legend>
+              <p className="muted">เลือกได้หลายบทบาท หรือเว้นไว้เพื่อกำหนดภายหลัง</p>
+              {rolesQuery.isPending && <p>กำลังโหลดบทบาท…</p>}
+              {rolesQuery.isError && <ErrorState retry={() => void rolesQuery.refetch()} />}
+              {rolesQuery.data?.roles.map((role) => (
+                <label className="check-row" key={role.id}>
+                  <input
+                    type="checkbox"
+                    checked={selectedRoles.includes(role.id)}
+                    disabled={mutation.isPending}
+                    onChange={(event) =>
+                      setSelectedRoles((current) =>
+                        event.target.checked
+                          ? [...current, role.id]
+                          : current.filter((roleId) => roleId !== role.id),
+                      )
+                    }
+                  />
+                  {t(String(role.name))}
+                </label>
+              ))}
+            </fieldset>
+          )}
+        </RecordForm>
+      )}
+      {roleEditing && (
+        <Modal title={'แก้ไขบทบาท · ' + roleEditing.name} onClose={() => setRoleEditing(null)}>
+          <AccessEditor module="profiles" record={roleEditing} />
+          <div className="form-actions">
+            <button type="button" onClick={() => setRoleEditing(null)}>
+              ปิด
+            </button>
+          </div>
+        </Modal>
       )}
       {pending && (
         <ConfirmDialog
-          title="Confirm operational change"
-          message="This action updates related records and will be recorded in the audit history. Confirm the details before continuing."
+          title="ยืนยันการเปลี่ยนแปลง"
+          message="การดำเนินการนี้จะปรับปรุงข้อมูลที่เกี่ยวข้องและบันทึกประวัติ กรุณาตรวจสอบรายละเอียดก่อนยืนยัน"
           onClose={() => setPending(null)}
           busy={mutation.isPending}
           onConfirm={() => mutation.mutate(pending)}
         />
       )}
+      <QuickViewDrawer
+        module={module}
+        row={previewRow}
+        labels={labels}
+        canEdit={Boolean(
+          previewRow &&
+            !module.immutable &&
+            can(grants, module.key, 'update') &&
+            !(
+              module.key === 'assets' &&
+              ['disposed', 'retired'].includes(String(previewRow.status))
+            ) &&
+            !(
+              module.key === 'work_orders' &&
+              ['Closed', 'Cancelled'].includes(String(previewRow.status))
+            ) &&
+            !(isUsers && isDemo && manageRoles && !rolesQuery.data),
+        )}
+        onClose={() => setPreviewRow(null)}
+        onEdit={(r) => {
+          setEditing(r);
+          setSelectedRoles(roleIdsFor(r.id));
+          setOpen(true);
+        }}
+      />
       {deleting && (
         <ConfirmDialog
-          title="Delete record?"
-          message="This cannot be undone. Records that are in use cannot be deleted."
+          title="ยืนยันการลบรายการ?"
+          message="การลบไม่สามารถย้อนกลับได้ และไม่สามารถลบรายการที่มีข้อมูลอื่นอ้างอิงอยู่"
           busy={deletion.isPending}
           onClose={() => setDeleting(null)}
           onConfirm={() => deletion.mutate(deleting.id)}

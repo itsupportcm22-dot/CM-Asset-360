@@ -3,7 +3,7 @@ const url = import.meta.env.VITE_SUPABASE_URL?.trim();
 const key = import.meta.env.VITE_SUPABASE_ANON_KEY?.trim();
 export let configurationError: string | null =
   Boolean(url) !== Boolean(key)
-    ? 'Set both Supabase environment variables, or leave both blank for Demo Mode.'
+    ? 'กรุณาตั้งค่าตัวแปร Supabase ทั้งสองค่า หรือเว้นว่างทั้งสองค่าเพื่อใช้โหมดทดลอง'
     : null;
 export let supabase: SupabaseClient | null = null;
 if (url && key) {
@@ -11,7 +11,7 @@ if (url && key) {
     supabase = createClient(url, key);
   } catch {
     configurationError =
-      'The Supabase configuration is invalid. Check the project URL and public anon key.';
+      'การตั้งค่า Supabase ไม่ถูกต้อง กรุณาตรวจสอบ URL โครงการและ public anon key';
   }
 }
 export const isDemo = !url && !key;

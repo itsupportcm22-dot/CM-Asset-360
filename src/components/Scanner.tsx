@@ -1,22 +1,112 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { Camera, Search } from 'lucide-react';
+import { list } from '../services/data';
 import { Modal } from './ui';
-type Detector = { detect: (source: HTMLVideoElement) => Promise<{ rawValue: string }[]> };
+
+type Detector = {
+  detect: (source: HTMLVideoElement | ImageBitmap) => Promise<{ rawValue: string }[]>;
+};
 type DetectorConstructor = new (options: { formats: string[] }) => Detector;
-export function Scanner({ onClose }: { onClose: () => void }) {
-  const video = useRef<HTMLVideoElement>(null),
-    navigate = useNavigate();
-  const [message, setMessage] = useState('Starting camera…'),
-    [manual, setManual] = useState('');
+
+export function parseAssetPathFromScan(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  // Support direct relative path or URL from ANY origin/domain/IP so printed labels never break on migration.
+  const match = trimmed.match(/\/assets\/([a-zA-Z0-9_-]+)/);
+  if (match) return '/assets/' + match[1];
+  return null;
+}
+
+export function Scanner({
+  onClose,
+  onDetectAssetId,
+  continuous = false,
+}: {
+  onClose: () => void;
+  onDetectAssetId?: (assetId: string) => void;
+  continuous?: boolean;
+}) {
+  const video = useRef<HTMLVideoElement>(null);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const lastScanRef = useRef<{ value: string; at: number }>({ value: '', at: 0 });
+  const navigate = useNavigate();
+  const [cameraReady, setCameraReady] = useState(false);
+  const [message, setMessage] = useState('กำลังเปิดกล้อง…');
+  const [manual, setManual] = useState('');
+  const [searching, setSearching] = useState(false);
+
+  const handleDecoded = useCallback(
+    async (raw: string, fromCamera = false): Promise<boolean> => {
+      const value = raw.trim();
+      if (!value) return false;
+
+      if (fromCamera) {
+        const now = Date.now();
+        if (lastScanRef.current.value === value && now - lastScanRef.current.at < 2500) {
+          return false;
+        }
+        lastScanRef.current = { value, at: now };
+      }
+
+      // 1) Check if it's an Asset QR URL or path (/assets/<id>) from any origin
+      const directPath = parseAssetPathFromScan(value);
+      if (directPath) {
+        const assetId = directPath.replace('/assets/', '');
+        if (onDetectAssetId) onDetectAssetId(assetId);
+        else navigate(directPath);
+        if (continuous && onDetectAssetId) {
+          setMessage(`สแกนรหัสแล้ว — พร้อมสแกนรายการถัดไป`);
+          setManual('');
+          return false;
+        }
+        onClose();
+        return true;
+      }
+
+      // 2) Otherwise look up by Asset Code / Barcode / Asset Tag / Serial Number
+      setSearching(true);
+      try {
+        const res = await list('assets', { search: value, size: 10 });
+        const needle = value.toLowerCase();
+        const exact =
+          res.rows.find((r) =>
+            [r.code, r.barcode, r.asset_tag, r.serial_number, r.id].some(
+              (v) => v && String(v).toLowerCase() === needle,
+            ),
+          ) ?? (res.rows.length === 1 ? res.rows[0] : null);
+        if (exact) {
+          if (onDetectAssetId) onDetectAssetId(exact.id);
+          else navigate('/assets/' + exact.id);
+          if (continuous && onDetectAssetId) {
+            setMessage(`พบ ${exact.code ?? exact.name} — พร้อมสแกนรายการถัดไป`);
+            setManual('');
+            return false;
+          }
+          onClose();
+          return true;
+        }
+        setMessage(`ไม่พบทรัพย์สินที่ตรงกับ "${value}" กรุณาตรวจสอบรหัสหรือลองสแกนใหม่`);
+        return false;
+      } catch {
+        setMessage('ค้นหาทรัพย์สินไม่สำเร็จ กรุณาลองอีกครั้ง');
+        return false;
+      } finally {
+        setSearching(false);
+      }
+    },
+    [continuous, navigate, onClose, onDetectAssetId],
+  );
+
   useEffect(() => {
-    let stream: MediaStream | undefined,
-      timer: ReturnType<typeof setTimeout> | undefined,
-      stopped = false;
+    let stream: MediaStream | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+
     async function start() {
-      const ctor = (window as unknown as { BarcodeDetector?: DetectorConstructor }).BarcodeDetector;
-      if (!ctor) {
+      if (!navigator.mediaDevices?.getUserMedia) {
         setMessage(
-          'Camera scanning is not supported by this browser. Paste an asset QR URL below, or use your phone camera to open it.',
+          'อุปกรณ์นี้ไม่รองรับการเปิดกล้องผ่านเบราว์เซอร์ กรุณาสแกนด้วยเครื่องยิงบาร์โค้ด พิมพ์รหัสทรัพย์สิน หรือเลือกรูปถ่ายด้านล่าง',
         );
         return;
       }
@@ -28,30 +118,57 @@ export function Scanner({ onClose }: { onClose: () => void }) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
-        video.current!.srcObject = stream;
-        await video.current!.play();
-        setMessage('Point your camera at an asset QR label.');
-        const detector = new ctor({ formats: ['qr_code'] });
+        if (video.current) {
+          video.current.srcObject = stream;
+          await video.current.play();
+        }
+        setCameraReady(true);
+        setMessage(
+          continuous
+            ? 'โหมดสแกนต่อเนื่อง · หันกล้องไปที่ป้ายทรัพย์สินทีละชิ้น'
+            : 'หันกล้องไปที่คิวอาร์โค้ดหรือบาร์โค้ดบนป้ายทรัพย์สิน',
+        );
+
+        const ctor = (window as unknown as { BarcodeDetector?: DetectorConstructor })
+          .BarcodeDetector;
+        const nativeDetector = ctor
+          ? new ctor({ formats: ['qr_code', 'code_128', 'code_39', 'ean_13', 'ean_8', 'upc_a'] })
+          : null;
+        // Load pure-JS jsQR fallback automatically on iOS Safari / Firefox / unsupported browsers.
+        const jsQR = nativeDetector ? null : (await import('jsqr')).default;
+
         const scan = async () => {
-          if (stopped) return;
+          if (stopped || !video.current) return;
           try {
-            const codes = await detector.detect(video.current!);
-            for (const code of codes) {
-              const url = new URL(code.rawValue, window.location.origin);
-              if (url.origin === window.location.origin && /^\/assets\/[^/]+$/.test(url.pathname)) {
-                navigate(url.pathname);
-                onClose();
-                return;
+            if (nativeDetector) {
+              const codes = await nativeDetector.detect(video.current);
+              for (const code of codes) {
+                if (await handleDecoded(code.rawValue, true)) return;
+              }
+            } else if (jsQR && canvas.current && video.current.videoWidth > 0) {
+              const ctx = canvas.current.getContext('2d', { willReadFrequently: true });
+              if (ctx) {
+                canvas.current.width = video.current.videoWidth;
+                canvas.current.height = video.current.videoHeight;
+                ctx.drawImage(video.current, 0, 0);
+                const img = ctx.getImageData(0, 0, canvas.current.width, canvas.current.height);
+                const decoded = jsQR(img.data, img.width, img.height, {
+                  inversionAttempts: 'dontInvert',
+                });
+                if (decoded?.data && (await handleDecoded(decoded.data, true))) return;
               }
             }
           } catch {
-            setMessage('Unable to read this code. Try better lighting or paste the URL.');
+            // Keep scanning quietly on transient frame errors.
           }
-          timer = setTimeout(() => void scan(), 400);
+          timer = setTimeout(() => void scan(), 350);
         };
         void scan();
       } catch {
-        setMessage('Camera access is unavailable. Allow camera access or paste an asset QR URL.');
+        setCameraReady(false);
+        setMessage(
+          'เปิดกล้องไม่สำเร็จ กรุณาอนุญาตการใช้กล้อง หรือยิงบาร์โค้ด / พิมพ์รหัสทรัพย์สินด้านล่าง',
+        );
       }
     }
     void start();
@@ -60,31 +177,101 @@ export function Scanner({ onClose }: { onClose: () => void }) {
       if (timer) clearTimeout(timer);
       stream?.getTracks().forEach((t) => t.stop());
     };
-  }, [navigate, onClose]);
+  }, [continuous, handleDecoded]);
+
+  async function scanFromImageFile(file: File) {
+    setSearching(true);
+    let bitmap: ImageBitmap | null = null;
+    try {
+      bitmap = await createImageBitmap(file);
+      const ctor = (window as unknown as { BarcodeDetector?: DetectorConstructor }).BarcodeDetector;
+      if (ctor) {
+        try {
+          const detector = new ctor({
+            formats: ['qr_code', 'code_128', 'code_39', 'ean_13', 'ean_8', 'upc_a'],
+          });
+          const codes = await detector.detect(bitmap);
+          if (codes[0]?.rawValue) {
+            await handleDecoded(codes[0].rawValue);
+            return;
+          }
+        } catch {
+          // Fall through to jsQR below.
+        }
+      }
+      const jsQR = (await import('jsqr')).default;
+      const offscreen = document.createElement('canvas');
+      offscreen.width = bitmap.width;
+      offscreen.height = bitmap.height;
+      const ctx = offscreen.getContext('2d');
+      if (!ctx) throw new Error('Canvas unavailable');
+      ctx.drawImage(bitmap, 0, 0);
+      const img = ctx.getImageData(0, 0, offscreen.width, offscreen.height);
+      const decoded = jsQR(img.data, img.width, img.height);
+      if (decoded?.data) {
+        await handleDecoded(decoded.data);
+      } else {
+        setMessage('ไม่พบคิวอาร์โค้ดหรือบาร์โค้ดในภาพที่เลือก ลองถ่ายให้ชัดและสว่างขึ้น');
+      }
+    } catch {
+      setMessage('ไม่สามารถอ่านภาพที่เลือกได้ กรุณาลองใหม่หรือพิมพ์รหัสทรัพย์สิน');
+    } finally {
+      bitmap?.close();
+      setSearching(false);
+    }
+  }
+
+  const isCoarsePointer =
+    typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
+
   return (
-    <Modal title="Scan an asset" onClose={onClose}>
-      <video ref={video} muted playsInline className="scanner-video" />
-      <p role="status">{message}</p>
+    <Modal title="สแกนคิวอาร์โค้ด / บาร์โค้ดทรัพย์สิน" onClose={onClose}>
+      <video
+        ref={video}
+        muted
+        playsInline
+        className="scanner-video"
+        style={cameraReady ? undefined : { display: 'none' }}
+      />
+      <canvas ref={canvas} style={{ display: 'none' }} />
+      <p role="status" className="muted" style={{ marginTop: 10 }}>
+        {message}
+      </p>
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          try {
-            const url = new URL(manual, window.location.origin);
-            if (url.origin !== window.location.origin || !/^\/assets\/[^/]+$/.test(url.pathname))
-              throw new Error();
-            navigate(url.pathname);
-            onClose();
-          } catch {
-            setMessage('Enter an asset URL from this workspace.');
-          }
+          void handleDecoded(manual);
         }}
       >
         <label>
-          Asset QR URL
-          <input value={manual} onChange={(e) => setManual(e.target.value)} required />
+          รหัสทรัพย์สิน / บาร์โค้ด / หมายเลขเครื่อง / URL คิวอาร์โค้ด
+          <input
+            autoFocus={!isCoarsePointer}
+            placeholder="เช่น AST-000001, SN2026-101 หรือยิงจากปืนบาร์โค้ด USB…"
+            value={manual}
+            onChange={(e) => setManual(e.target.value)}
+            required
+          />
         </label>
-        <div className="form-actions">
-          <button className="primary">Open asset</button>
+        <div className="form-actions" style={{ justifyContent: 'space-between' }}>
+          <label className="button" style={{ margin: 0 }}>
+            <Camera size={16} />
+            สแกนจากรูปภาพ
+            <input
+              type="file"
+              accept="image/*"
+              capture="environment"
+              className="sr-only"
+              onChange={(e) => {
+                if (e.target.files?.[0]) void scanFromImageFile(e.target.files[0]);
+                e.target.value = '';
+              }}
+            />
+          </label>
+          <button className="primary" disabled={searching}>
+            <Search size={16} />
+            {searching ? 'กำลังค้นหา…' : 'เปิดข้อมูลทรัพย์สิน'}
+          </button>
         </div>
       </form>
     </Modal>

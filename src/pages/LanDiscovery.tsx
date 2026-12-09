@@ -1,0 +1,1410 @@
+import { Fragment, useMemo, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
+import {
+  Radar,
+  Monitor,
+  Printer,
+  Network,
+  Package,
+  Layers,
+  Upload,
+  RefreshCw,
+  Plus,
+  CheckCircle2,
+  EyeOff,
+  Eye,
+  Download,
+  Copy,
+  Terminal,
+  Cpu,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { all, save } from '../services/data';
+import { isDemo } from '../lib/supabase';
+import { useAuth } from '../app/auth';
+import { can, friendlyError } from '../lib/permissions';
+import {
+  EmptyState,
+  ErrorState,
+  LoadingSkeleton,
+  MetricCard,
+  Modal,
+  PageHeader,
+  StatusBadge,
+} from '../components/ui';
+import {
+  buildAssetPatchFromDevice,
+  buildDeviceFingerprint,
+  classifyDiscoveryCategory,
+  compareDiscoveredDevices,
+  diffDiscoveredWithAsset,
+  DISCOVERY_CATEGORY_META,
+  matchDiscoveredAsset,
+  type DiscoveredDevice,
+  type DiscoveryCategory,
+  type DiscoveryCategoryFilter,
+  type SoftwareEntry,
+} from '../lib/discovery';
+import { byKey } from '../lib/modules';
+import { fieldLabel, formatDate, t } from '../lib/locale';
+import { copyText as safeCopyText, parseJsonResponse } from '../lib/clipboard';
+import type { Row } from '../types/domain';
+
+type LocalSubnet = {
+  interface: string;
+  ip: string;
+  mac: string | null;
+  cidr: string;
+  hostCount: number;
+};
+
+function parseSoftwareList(raw: unknown): SoftwareEntry[] {
+  if (Array.isArray(raw)) return raw as SoftwareEntry[];
+  if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as SoftwareEntry[]) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function rowToDiscovered(row: Row): DiscoveredDevice {
+  return {
+    id: row.id,
+    source: (row.source as DiscoveredDevice['source']) ?? 'lan_scan',
+    fingerprint: String(row.fingerprint ?? row.id),
+    hostname: row.hostname ? String(row.hostname) : null,
+    ip_address: row.ip_address ? String(row.ip_address) : null,
+    mac_address: row.mac_address ? String(row.mac_address) : null,
+    serial_number: row.serial_number ? String(row.serial_number) : null,
+    manufacturer: row.manufacturer ? String(row.manufacturer) : null,
+    model: row.model ? String(row.model) : null,
+    it_type: row.it_type ? String(row.it_type) : null,
+    operating_system: row.operating_system ? String(row.operating_system) : null,
+    os_version: row.os_version ? String(row.os_version) : null,
+    cpu: row.cpu ? String(row.cpu) : null,
+    ram: row.ram ? String(row.ram) : null,
+    storage: row.storage ? String(row.storage) : null,
+    gpu: row.gpu ? String(row.gpu) : null,
+    domain: row.domain ? String(row.domain) : null,
+    antivirus: row.antivirus ? String(row.antivirus) : null,
+    logged_in_user: row.logged_in_user ? String(row.logged_in_user) : null,
+    open_ports: row.open_ports ? String(row.open_ports) : null,
+    installed_software: parseSoftwareList(row.installed_software),
+    status: (row.status as DiscoveredDevice['status']) ?? 'Pending',
+    matched_asset_id: row.matched_asset_id ? String(row.matched_asset_id) : null,
+    last_seen_at: row.last_seen_at ? String(row.last_seen_at) : row.updated_at,
+  };
+}
+
+function CategoryIcon({ category, size = 15 }: { category: DiscoveryCategoryFilter; size?: number }) {
+  if (category === 'computer') return <Monitor size={size} />;
+  if (category === 'printer') return <Printer size={size} />;
+  if (category === 'network') return <Network size={size} />;
+  if (category === 'other') return <Package size={size} />;
+  return <Layers size={size} />;
+}
+
+export default function LanDiscovery() {
+  const { grants } = useAuth();
+  const qc = useQueryClient();
+
+  const [tab, setTab] = useState<'scan' | 'agent'>('scan');
+  const [cidr, setCidr] = useState('');
+  const [deepWindows, setDeepWindows] = useState(true);
+  const [showScanAdvanced, setShowScanAdvanced] = useState(false);
+  const [snmpCommunity, setSnmpCommunity] = useState('public');
+  const [scanUser, setScanUser] = useState('');
+  const [scanPass, setScanPass] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const [collectingLocal, setCollectingLocal] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [filterMode, setFilterMode] = useState<'all' | 'new' | 'matched' | 'ignored'>('all');
+  const [categoryFilter, setCategoryFilter] = useState<DiscoveryCategoryFilter>('all');
+  const [search, setSearch] = useState('');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [inspecting, setInspecting] = useState<DiscoveredDevice | null>(null);
+  const [syncSoftware, setSyncSoftware] = useState(true);
+  const [scanSummary, setScanSummary] = useState('');
+
+  const canView = can(grants, 'assets', 'view');
+  const canWrite = can(grants, 'assets', 'create') || can(grants, 'assets', 'update');
+
+  // Probe whether the local Node LAN Scanner API is available on this origin.
+  const ifaceQuery = useQuery({
+    queryKey: ['lan-interfaces'],
+    retry: false,
+    staleTime: 300000,
+    queryFn: async () => {
+      const res = await fetch('/api/lan/interfaces');
+      if (!res.ok) throw new Error('Scanner API unavailable');
+      const data = (await res.json()) as { subnets: LocalSubnet[]; hostname: string };
+      if (data.subnets[0]?.cidr) setCidr((cur) => cur || data.subnets[0].cidr);
+      return data;
+    },
+  });
+
+  const dataQuery = useQuery({
+    queryKey: ['lan-discovery-data'],
+    enabled: canView,
+    queryFn: async () => {
+      const [discovered, assets, categories, brands] = await Promise.all([
+        all('discovered_devices').catch(() => [] as Row[]),
+        all('assets'),
+        all('asset_categories').catch(() => [] as Row[]),
+        all('brands').catch(() => [] as Row[]),
+      ]);
+      return {
+        devices: discovered.map(rowToDiscovered),
+        assets,
+        categories,
+        brands,
+      };
+    },
+  });
+
+  // Persist a batch of discovered/agent devices into `discovered_devices` (deduplicated by fingerprint).
+  async function saveDiscoveredBatch(incoming: DiscoveredDevice[]) {
+    const existing = dataQuery.data?.devices ?? [];
+    const assets = dataQuery.data?.assets ?? [];
+    const byFp = new Map(existing.map((d) => [d.fingerprint, d]));
+
+    let savedCount = 0;
+    for (const raw of incoming) {
+      const fp = raw.fingerprint || buildDeviceFingerprint(raw);
+      const prev = byFp.get(fp);
+      const match = matchDiscoveredAsset(raw, assets);
+      const swPayload = isDemo
+        ? JSON.stringify(raw.installed_software ?? [])
+        : ((raw.installed_software ?? []) as unknown as string);
+
+      const recordValues = {
+        source: raw.source ?? 'lan_scan',
+        fingerprint: fp,
+        hostname: raw.hostname || prev?.hostname || null,
+        ip_address: raw.ip_address || prev?.ip_address || null,
+        mac_address: raw.mac_address || prev?.mac_address || null,
+        serial_number: raw.serial_number || prev?.serial_number || null,
+        manufacturer: raw.manufacturer || prev?.manufacturer || null,
+        model: raw.model || prev?.model || null,
+        it_type: raw.it_type || prev?.it_type || 'Other',
+        operating_system: raw.operating_system || prev?.operating_system || null,
+        os_version: raw.os_version || prev?.os_version || null,
+        cpu: raw.cpu || prev?.cpu || null,
+        ram: raw.ram || prev?.ram || null,
+        storage: raw.storage || prev?.storage || null,
+        gpu: raw.gpu || prev?.gpu || null,
+        domain: raw.domain || prev?.domain || null,
+        antivirus: raw.antivirus || prev?.antivirus || null,
+        logged_in_user: raw.logged_in_user || prev?.logged_in_user || null,
+        open_ports: raw.open_ports || prev?.open_ports || null,
+        installed_software:
+          raw.installed_software?.length
+            ? swPayload
+            : isDemo
+              ? JSON.stringify(prev?.installed_software ?? [])
+              : ((prev?.installed_software ?? []) as unknown as string),
+        matched_asset_id: match?.asset.id ?? prev?.matched_asset_id ?? null,
+        status: prev?.status === 'Ignored' ? 'Ignored' : 'Pending',
+        last_seen_at: raw.last_seen_at || new Date().toISOString(),
+      };
+
+      await save('discovered_devices', recordValues, prev?.id);
+      savedCount++;
+    }
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: ['lan-discovery-data'] }),
+      qc.invalidateQueries({ queryKey: ['dashboard-pending-discovered'] }),
+    ]);
+    return savedCount;
+  }
+
+  async function runLanScan() {
+    const targetCidr = cidr.trim() || ifaceQuery.data?.subnets[0]?.cidr;
+    if (!targetCidr) {
+      toast.error('กรุณาระบุช่วง Private Subnet เช่น 192.168.1.0/24');
+      return;
+    }
+    setScanning(true);
+    setScanSummary(
+      `กำลังสแกนเชิงลึกวง ${targetCidr} (Ping + ARP + NetBIOS + SNMP ปริ้นเตอร์/สวิตช์ + HTTP${deepWindows ? ' + ดึงสเปก Windows WinRM/WMI' : ''})…`,
+    );
+    try {
+      const res = await fetch('/api/lan/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cidr: targetCidr,
+          deepWindows,
+          snmpCommunity: snmpCommunity.trim() || 'public',
+          ...(deepWindows && scanUser.trim() && scanPass
+            ? { username: scanUser.trim(), password: scanPass }
+            : {}),
+        }),
+      });
+      const json = await parseJsonResponse<{
+        devices?: DiscoveredDevice[];
+        cidr?: string;
+        scannedHosts?: number;
+        durationMs?: number;
+        stats?: {
+          snmpEnriched?: number;
+          httpEnriched?: number;
+          netbiosEnriched?: number;
+          windowsDeepSucceeded?: number;
+        };
+        error?: string;
+      }>(res, 'สแกนวง LAN ไม่สำเร็จ');
+      if (!res.ok) throw new Error(json.error || 'สแกนวง LAN ไม่สำเร็จ');
+      setScanPass('');
+      const count = await saveDiscoveredBatch(json.devices ?? []);
+      const sec = ((json.durationMs ?? 0) / 1000).toFixed(1);
+      const st = json.stats;
+      const details = st
+        ? [
+            st.windowsDeepSucceeded ? `สเปกลึก Windows ${st.windowsDeepSucceeded}` : '',
+            st.snmpEnriched ? `SNMP ${st.snmpEnriched}` : '',
+            st.httpEnriched ? `เว็บ/ปริ้นเตอร์ ${st.httpEnriched}` : '',
+            st.netbiosEnriched ? `NetBIOS ${st.netbiosEnriched}` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : '';
+      setScanSummary(
+        `สแกน ${json.cidr} (${json.scannedHosts} IP) เสร็จใน ${sec} วินาที · พบอุปกรณ์ออนไลน์ ${count} รายการ${details ? ` (${details})` : ''}`,
+      );
+      toast.success(`สแกนเสร็จสิ้น พบอุปกรณ์ ${count} รายการ`);
+    } catch (e) {
+      setScanSummary('');
+      toast.error(friendlyError(e));
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  async function runLocalDeepScan() {
+    setCollectingLocal(true);
+    try {
+      const res = await fetch('/api/lan/collect-local', { method: 'POST' });
+      const json = await parseJsonResponse<{ device?: DiscoveredDevice; error?: string }>(
+        res,
+        'ดึงข้อมูลเครื่องปัจจุบันไม่สำเร็จ',
+      );
+      if (!res.ok) throw new Error(json.error || 'ดึงข้อมูลเครื่องปัจจุบันไม่สำเร็จ');
+      if (json.device) {
+        await saveDiscoveredBatch([json.device]);
+        toast.success(`ดึงสเปกเครื่อง ${json.device.hostname ?? 'ปัจจุบัน'} เรียบร้อยแล้ว`);
+      }
+    } catch (e) {
+      toast.error(friendlyError(e));
+    } finally {
+      setCollectingLocal(false);
+    }
+  }
+
+  async function pullAgentInbox() {
+    setCollectingLocal(true);
+    try {
+      const res = await fetch('/api/lan/inbox');
+      const json = await parseJsonResponse<{ devices?: DiscoveredDevice[]; error?: string }>(
+        res,
+        'โหลดข้อมูลจาก Agent Inbox ไม่สำเร็จ',
+      );
+      if (!res.ok) throw new Error(json.error || 'โหลดข้อมูลจาก Agent Inbox ไม่สำเร็จ');
+      const list = json.devices ?? [];
+      if (!list.length) {
+        toast.info('ยังไม่มีข้อมูลใหม่ใน Agent Inbox');
+        return;
+      }
+      await saveDiscoveredBatch(list);
+      await fetch('/api/lan/inbox', { method: 'DELETE' });
+      toast.success(`นำเข้าข้อมูลจาก PowerShell Agent แล้ว ${list.length} เครื่อง`);
+    } catch (e) {
+      toast.error(friendlyError(e));
+    } finally {
+      setCollectingLocal(false);
+    }
+  }
+
+  async function handleJsonUpload(file: File) {
+    setCollectingLocal(true);
+    try {
+      const parsed = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
+      const rawList = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.devices)
+          ? parsed.devices
+          : [parsed];
+      const normalized: DiscoveredDevice[] = rawList
+        .filter((d: unknown) => d && typeof d === 'object')
+        .map((d: Record<string, unknown>) => ({
+          source: 'json_upload',
+          fingerprint: buildDeviceFingerprint(d as Partial<DiscoveredDevice>),
+          hostname: d.hostname ? String(d.hostname) : null,
+          ip_address: d.ip_address ? String(d.ip_address) : null,
+          mac_address: d.mac_address ? String(d.mac_address) : null,
+          serial_number: d.serial_number ? String(d.serial_number) : null,
+          manufacturer: d.manufacturer ? String(d.manufacturer) : null,
+          model: d.model ? String(d.model) : null,
+          it_type: d.it_type ? String(d.it_type) : 'Desktop',
+          operating_system: d.operating_system ? String(d.operating_system) : null,
+          os_version: d.os_version ? String(d.os_version) : null,
+          cpu: d.cpu ? String(d.cpu) : null,
+          ram: d.ram ? String(d.ram) : null,
+          storage: d.storage ? String(d.storage) : null,
+          gpu: d.gpu ? String(d.gpu) : null,
+          domain: d.domain ? String(d.domain) : null,
+          antivirus: d.antivirus ? String(d.antivirus) : null,
+          logged_in_user: d.logged_in_user ? String(d.logged_in_user) : null,
+          open_ports: d.open_ports ? String(d.open_ports) : null,
+          installed_software: parseSoftwareList(d.installed_software),
+          last_seen_at: d.last_seen_at ? String(d.last_seen_at) : new Date().toISOString(),
+        }));
+      if (!normalized.length) throw new Error('ไม่พบข้อมูลอุปกรณ์ในไฟล์ JSON');
+      const count = await saveDiscoveredBatch(normalized);
+      toast.success(`นำเข้าผลสแกนจากไฟล์ JSON แล้ว ${count} เครื่อง`);
+    } catch (e) {
+      toast.error(e instanceof SyntaxError ? 'ไฟล์ JSON ไม่ถูกต้อง' : friendlyError(e));
+    } finally {
+      setCollectingLocal(false);
+    }
+  }
+
+  async function syncInstalledSoftware(assetId: string, softwareList: SoftwareEntry[]) {
+    if (!softwareList.length || !can(grants, 'software', 'create')) return;
+    const [existingSoftware, existingInstalls] = await Promise.all([
+      all('software').catch(() => [] as Row[]),
+      all('software_installations', { filters: { asset_id: assetId } }).catch(() => [] as Row[]),
+    ]);
+    const swByName = new Map(existingSoftware.map((s) => [String(s.name).toLowerCase(), s]));
+    const installedIds = new Set(existingInstalls.map((i) => String(i.software_id)));
+
+    // Sync up to 40 key software entries per device to keep database tidy.
+    for (const item of softwareList.slice(0, 40)) {
+      const key = item.name.trim().toLowerCase();
+      if (!key) continue;
+      let swRow = swByName.get(key);
+      if (!swRow) {
+        swRow = await save('software', {
+          name: item.name.trim(),
+          publisher: item.publisher ?? null,
+          version: item.version ?? null,
+        });
+        swByName.set(key, swRow);
+      }
+      if (!installedIds.has(swRow.id)) {
+        await save('software_installations', {
+          software_id: swRow.id,
+          asset_id: assetId,
+          installed_date: new Date().toISOString().slice(0, 10),
+          notes: 'ตรวจพบอัตโนมัติจาก Windows Inventory Agent',
+        });
+        installedIds.add(swRow.id);
+      }
+    }
+  }
+
+  async function importAsNewAsset(
+    device: DiscoveredDevice,
+    includeSoftware = false,
+    options?: { silent?: boolean; skipInvalidate?: boolean },
+  ) {
+    if (!device.id) return;
+    setBusyId(device.id);
+    try {
+      const categories = dataQuery.data?.categories ?? [];
+      const brands = dataQuery.data?.brands ?? [];
+
+      const devCategory = classifyDiscoveryCategory(device.it_type);
+      const matchedCat =
+        categories.find((c) => {
+          const name = String(c.name ?? '').toLowerCase();
+          if (devCategory === 'network') return /เครือข่าย|network/.test(name);
+          if (devCategory === 'printer') return /ปริ้น|พิมพ์|printer|ต่อพ่วง|สำนักงาน/.test(name);
+          if (devCategory === 'other') return /ต่อพ่วง|อุปกรณ์|สำนักงาน|peripheral|other/.test(name);
+          return /คอมพิวเตอร์|ไอที|computer|it/.test(name);
+        }) ??
+        categories.find((c) => /คอมพิวเตอร์|ไอที|computer|it/.test(String(c.name ?? '').toLowerCase()));
+      const matchedBrand = device.manufacturer
+        ? brands.find((b) =>
+            device.manufacturer!.toLowerCase().includes(String(b.name ?? '').toLowerCase()),
+          )
+        : undefined;
+
+      const brandModelTitle = device.model
+        ? device.manufacturer &&
+          !device.model.toLowerCase().includes(device.manufacturer.toLowerCase())
+          ? `${device.manufacturer} ${device.model}`
+          : device.model
+        : '';
+
+      const displayName =
+        device.hostname ||
+        brandModelTitle ||
+        device.manufacturer ||
+        device.ip_address ||
+        device.mac_address ||
+        'อุปกรณ์เครือข่าย';
+
+      const created = await save('assets', {
+        name: displayName,
+        status: 'active',
+        category_id: matchedCat?.id ?? null,
+        brand_id: matchedBrand?.id ?? null,
+        description:
+          [device.manufacturer, device.model, device.logged_in_user ? `ผู้ใช้ล่าสุด: ${device.logged_in_user}` : '']
+            .filter(Boolean)
+            .join(' · ') || null,
+        ...buildAssetPatchFromDevice(device),
+      });
+
+      if (includeSoftware && device.installed_software?.length) {
+        await syncInstalledSoftware(created.id, device.installed_software);
+      }
+
+      await save(
+        'discovered_devices',
+        { status: 'Imported', matched_asset_id: created.id },
+        device.id,
+      );
+      setSelectedIds((prev) => prev.filter((id) => id !== device.id));
+      setInspecting(null);
+      if (!options?.skipInvalidate) {
+        await qc.invalidateQueries();
+      }
+      if (!options?.silent) {
+        toast.success(`ลงทะเบียนทรัพย์สิน ${created.code} · ${created.name} แล้ว`);
+      }
+      return true;
+    } catch (e) {
+      toast.error(friendlyError(e));
+      return false;
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function updateExistingAsset(
+    device: DiscoveredDevice,
+    asset: Row,
+    includeSoftware = false,
+  ) {
+    if (!device.id) return;
+    setBusyId(device.id);
+    try {
+      await save('assets', buildAssetPatchFromDevice(device), asset.id);
+      if (includeSoftware && device.installed_software?.length) {
+        await syncInstalledSoftware(asset.id, device.installed_software);
+      }
+      await save(
+        'discovered_devices',
+        { status: 'Updated', matched_asset_id: asset.id },
+        device.id,
+      );
+      setInspecting(null);
+      await qc.invalidateQueries();
+      toast.success(`อัปเดตข้อมูล ${asset.code} · ${asset.name} แล้ว`);
+    } catch (e) {
+      toast.error(friendlyError(e));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function toggleIgnore(device: DiscoveredDevice) {
+    if (!device.id) return;
+    setBusyId(device.id);
+    try {
+      const nextStatus = device.status === 'Ignored' ? 'Pending' : 'Ignored';
+      await save('discovered_devices', { status: nextStatus }, device.id);
+      await Promise.all([
+      qc.invalidateQueries({ queryKey: ['lan-discovery-data'] }),
+      qc.invalidateQueries({ queryKey: ['dashboard-pending-discovered'] }),
+    ]);
+      toast.success(nextStatus === 'Ignored' ? 'ย้ายไประบุว่าละเว้นแล้ว' : 'นำกลับมารอตรวจสอบแล้ว');
+    } catch (e) {
+      toast.error(friendlyError(e));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function bulkImportSelected(targets: DiscoveredDevice[]) {
+    if (!targets.length) return;
+    setBulkBusy(true);
+    let okCount = 0;
+    try {
+      for (const dev of targets) {
+        const ok = await importAsNewAsset(dev, false, { silent: true, skipInvalidate: true });
+        if (ok) okCount++;
+      }
+      await qc.invalidateQueries();
+      if (okCount > 0) {
+        toast.success(`ลงทะเบียนทรัพย์สินใหม่เรียบร้อยแล้ว ${okCount} รายการ`);
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function bulkIgnoreSelected(targets: DiscoveredDevice[]) {
+    if (!targets.length) return;
+    setBulkBusy(true);
+    let okCount = 0;
+    try {
+      for (const dev of targets) {
+        if (!dev.id) continue;
+        await save('discovered_devices', { status: 'Ignored' }, dev.id);
+        okCount++;
+      }
+      setSelectedIds([]);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['lan-discovery-data'] }),
+        qc.invalidateQueries({ queryKey: ['dashboard-pending-discovered'] }),
+      ]);
+      if (okCount > 0) {
+        toast.success(`ย้ายไปรายการที่ละเว้นแล้ว ${okCount} รายการ`);
+      }
+    } catch (e) {
+      toast.error(friendlyError(e));
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  const enriched = useMemo(() => {
+    const devices = dataQuery.data?.devices ?? [];
+    const assets = dataQuery.data?.assets ?? [];
+    return devices.map((device) => {
+      const match = matchDiscoveredAsset(device, assets);
+      const changes = match ? diffDiscoveredWithAsset(device, match.asset) : [];
+      const category = classifyDiscoveryCategory(device.it_type);
+      return { device, match, changes, category };
+    });
+  }, [dataQuery.data]);
+
+  const counts = useMemo(
+    () => ({
+      total: enriched.length,
+      newCount: enriched.filter((e) => !e.match && e.device.status !== 'Ignored').length,
+      matchedCount: enriched.filter((e) => Boolean(e.match) && e.device.status !== 'Ignored').length,
+      ignoredCount: enriched.filter((e) => e.device.status === 'Ignored').length,
+    }),
+    [enriched],
+  );
+
+  const statusFiltered = useMemo(
+    () =>
+      enriched.filter(({ device, match }) => {
+        if (filterMode === 'new') return !match && device.status !== 'Ignored';
+        if (filterMode === 'matched') return Boolean(match) && device.status !== 'Ignored';
+        if (filterMode === 'ignored') return device.status === 'Ignored';
+        return device.status !== 'Ignored';
+      }),
+    [enriched, filterMode],
+  );
+
+  const categoryCounts = useMemo(() => {
+    const tally: Record<DiscoveryCategoryFilter, number> = {
+      all: statusFiltered.length,
+      computer: 0,
+      printer: 0,
+      network: 0,
+      other: 0,
+    };
+    for (const item of statusFiltered) {
+      tally[item.category]++;
+    }
+    return tally;
+  }, [statusFiltered]);
+
+  const visible = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return statusFiltered
+      .filter(({ device, category }) => {
+        if (categoryFilter !== 'all' && category !== categoryFilter) return false;
+        if (!q) return true;
+        return [
+          device.hostname,
+          device.ip_address,
+          device.mac_address,
+          device.serial_number,
+          device.manufacturer,
+          device.model,
+          device.it_type,
+          device.it_type ? t(device.it_type) : '',
+          device.operating_system,
+          device.logged_in_user,
+        ].some((v) => v && v.toLowerCase().includes(q));
+      })
+      .sort((a, b) => compareDiscoveredDevices(a.device, b.device));
+  }, [statusFiltered, categoryFilter, search]);
+
+  const groupedVisible = useMemo(() => {
+    if (categoryFilter !== 'all') return [];
+    const byCat = new Map<DiscoveryCategory, typeof visible>();
+    for (const item of visible) {
+      const bucket = byCat.get(item.category) ?? [];
+      bucket.push(item);
+      byCat.set(item.category, bucket);
+    }
+    return DISCOVERY_CATEGORY_META.map((meta) => ({
+      ...meta,
+      items: byCat.get(meta.key) ?? [],
+    })).filter((g) => g.items.length > 0);
+  }, [visible, categoryFilter]);
+
+  const selectableVisible = useMemo(
+    () => visible.filter((e) => e.device.id && !e.match && e.device.status !== 'Ignored'),
+    [visible],
+  );
+  const visibleSelectedItems = useMemo(
+    () => selectableVisible.filter((e) => e.device.id && selectedIds.includes(e.device.id)),
+    [selectableVisible, selectedIds],
+  );
+  const allVisibleSelected =
+    selectableVisible.length > 0 && visibleSelectedItems.length === selectableVisible.length;
+  const anyBusy = bulkBusy || busyId !== null;
+
+  if (!canView) return <EmptyState text="คุณไม่มีสิทธิ์เข้าถึงระบบสแกนเครือข่าย LAN" />;
+
+  const localEndpoint = `${window.location.origin}/api/lan/ingest`;
+  const copyText = async (text: string) => {
+    const ok = await safeCopyText(text);
+    if (ok) toast.success('คัดลอกคำสั่งแล้ว');
+    else toast.error('ไม่สามารถคัดลอกคำสั่งได้');
+  };
+
+  const inspectingItem = inspecting
+    ? enriched.find((e) => e.device.id === inspecting.id) ?? null
+    : null;
+
+  return (
+    <>
+      <PageHeader
+        title="สแกนเครือข่าย LAN & รับข้อมูลเครื่อง"
+        description="ค้นหาคอมพิวเตอร์และอุปกรณ์ในวง LAN อัตโนมัติ จับคู่กับทรัพย์สินเดิมด้วย Serial / MAC / Hostname และบันทึกเข้าทะเบียนอย่างปลอดภัย"
+        breadcrumbs={[{ label: 'จัดการไอที' }, { label: 'สแกนเครือข่าย LAN' }]}
+      >
+        {ifaceQuery.data && canWrite && (
+          <>
+            <button
+              type="button"
+              disabled={collectingLocal || scanning}
+              onClick={() => void pullAgentInbox()}
+            >
+              <RefreshCw size={15} />
+              ดึงข้อมูลจาก Agent Inbox
+            </button>
+            <button
+              type="button"
+              disabled={collectingLocal || scanning}
+              onClick={() => void runLocalDeepScan()}
+            >
+              <Monitor size={15} />
+              {collectingLocal ? 'กำลังดึงสเปก…' : 'สแกนสเปกเครื่องนี้'}
+            </button>
+          </>
+        )}
+        {canWrite && (
+          <label className="button" style={{ margin: 0 }}>
+            <Upload size={15} />
+            นำเข้าไฟล์ JSON
+            <input
+              type="file"
+              aria-label="นำเข้าไฟล์ผลสแกน JSON"
+              className="sr-only"
+              accept=".json,application/json"
+              disabled={collectingLocal}
+              onChange={(e) => {
+                if (e.target.files?.[0]) void handleJsonUpload(e.target.files[0]);
+                e.target.value = '';
+              }}
+            />
+          </label>
+        )}
+      </PageHeader>
+
+      <div className="tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'scan'}
+          className={tab === 'scan' ? 'selected' : ''}
+          onClick={() => setTab('scan')}
+        >
+          สแกนวง LAN & กล่องตรวจสอบ ({counts.total - counts.ignoredCount})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'agent'}
+          className={tab === 'agent' ? 'selected' : ''}
+          onClick={() => setTab('agent')}
+        >
+          ติดตั้ง PowerShell Agent / GPO (สเปกละเอียดครบทุกเครื่อง)
+        </button>
+      </div>
+
+      {tab === 'scan' ? (
+        <>
+          <section className="panel padded" style={{ marginBottom: 18 }}>
+            {ifaceQuery.isError ? (
+              <p className="notice" style={{ margin: 0 }}>
+                โหมดสแกนวง LAN โดยตรงทำงานเมื่อเปิดผ่านเซิร์ฟเวอร์ในเครื่อง (<code>npm run local</code>{' '}
+                หรือ <code>npm run dev</code>) — หากเปิดผ่าน Cloud Hosting สามารถใช้ปุ่ม{' '}
+                <strong>นำเข้าไฟล์ JSON</strong> ด้านบน หรือให้เครื่องพนักงานส่งข้อมูลผ่าน{' '}
+                <strong>
+                  PowerShell Agent → Supabase Edge Function (<code>agent-ingest</code>)
+                </strong>{' '}
+                ได้ทันที
+              </p>
+            ) : (
+              <>
+                <div className="lan-scan-bar">
+                  <label style={{ flex: 1, minWidth: 220 }}>
+                    <span>ช่วงวง LAN (Private CIDR เช่น 192.168.1.0/24)</span>
+                    <input
+                      value={cidr}
+                      disabled={scanning}
+                      placeholder="192.168.1.0/24"
+                      onChange={(e) => setCidr(e.target.value)}
+                    />
+                  </label>
+                  {ifaceQuery.data && ifaceQuery.data.subnets.length > 0 && (
+                    <label style={{ minWidth: 240 }}>
+                      <span>เลือกจากการ์ดเครือข่ายบนเครื่องนี้</span>
+                      <select
+                        value={cidr}
+                        disabled={scanning}
+                        onChange={(e) => setCidr(e.target.value)}
+                      >
+                        {ifaceQuery.data.subnets.map((s) => (
+                          <option key={s.cidr} value={s.cidr}>
+                            {s.interface}: {s.cidr} ({s.hostCount} IP)
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={scanning || !canWrite}
+                    onClick={() => void runLanScan()}
+                  >
+                    <Radar size={16} />
+                    {scanning ? 'กำลังสแกนเชิงลึก…' : 'เริ่มสแกนวง LAN'}
+                  </button>
+                </div>
+                <div className="lan-deep-options">
+                  <label className="check-row" style={{ margin: 0, fontSize: 13 }}>
+                    <input
+                      type="checkbox"
+                      checked={deepWindows}
+                      disabled={scanning}
+                      onChange={(e) => setDeepWindows(e.target.checked)}
+                    />
+                    สแกนเชิงลึกดึงสเปก Windows (WinRM / WMI) + รุ่นปริ้นเตอร์/สวิตช์ (SNMP / HTTP / NetBIOS)
+                  </label>
+                  <button
+                    type="button"
+                    style={{ padding: '4px 10px', fontSize: 12.5 }}
+                    aria-expanded={showScanAdvanced}
+                    onClick={() => setShowScanAdvanced((v) => !v)}
+                  >
+                    {showScanAdvanced ? 'ซ่อนตั้งค่าขั้นสูง' : 'ตั้งค่าบัญชี Admin / SNMP'}
+                  </button>
+                </div>
+                {showScanAdvanced && (
+                  <div className="lan-advanced-grid">
+                    <label>
+                      <span>SNMP Community (สำหรับปริ้นเตอร์ / สวิตช์)</span>
+                      <input
+                        value={snmpCommunity}
+                        disabled={scanning}
+                        placeholder="public"
+                        onChange={(e) => setSnmpCommunity(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>บัญชี Admin โดเมน/เครื่องปลายทาง (ไม่บังคับ)</span>
+                      <input
+                        value={scanUser}
+                        disabled={scanning || !deepWindows}
+                        autoComplete="off"
+                        placeholder="DOMAIN\Administrator หรือ .\Administrator"
+                        onChange={(e) => setScanUser(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>รหัสผ่าน Admin (ใช้เฉพาะรอบสแกน ไม่บันทึก)</span>
+                      <input
+                        type="password"
+                        value={scanPass}
+                        disabled={scanning || !deepWindows}
+                        autoComplete="new-password"
+                        placeholder="รหัสผ่าน"
+                        onChange={(e) => setScanPass(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                )}
+                {scanSummary && (
+                  <p className="muted" role="status" style={{ marginTop: 10, marginBottom: 0 }}>
+                    {scanSummary}
+                  </p>
+                )}
+              </>
+            )}
+          </section>
+
+          <div className="metrics reliability">
+            <MetricCard label="อุปกรณ์ที่พบ (ไม่รวมละเว้น)" value={counts.total - counts.ignoredCount} />
+            <MetricCard
+              label="เครื่องใหม่ (ยังไม่ลงทะเบียน)"
+              value={counts.newCount}
+              tone={counts.newCount > 0 ? 'warn' : 'default'}
+            />
+            <MetricCard label="จับคู่กับทรัพย์สินเดิมแล้ว" value={counts.matchedCount} />
+            <MetricCard label="รายการที่ละเว้น (Ignore)" value={counts.ignoredCount} />
+          </div>
+
+          <section className="panel">
+            <div
+              className="discovery-cat-tabs"
+              role="tablist"
+              aria-label="แยกหมวดหมู่อุปกรณ์ที่สแกนพบ"
+            >
+              {(
+                [
+                  { key: 'all' as const, label: 'ทั้งหมด' },
+                  ...DISCOVERY_CATEGORY_META.map((m) => ({ key: m.key, label: m.label })),
+                ]
+              ).map((item) => {
+                const active = categoryFilter === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className={`discovery-cat-tab${active ? ' active' : ''}`}
+                    onClick={() => {
+                      setCategoryFilter(item.key);
+                      setSelectedIds([]);
+                    }}
+                  >
+                    <CategoryIcon category={item.key} size={15} />
+                    <span>{item.label}</span>
+                    <span className="discovery-cat-count">{categoryCounts[item.key]}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="table-toolbar" style={{ flexWrap: 'wrap' }}>
+              <div className="search-input">
+                <input
+                  aria-label="ค้นหาอุปกรณ์ที่สแกนพบ"
+                  placeholder="ค้นหา Hostname, IP, MAC, Serial, ยี่ห้อ, ประเภท…"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
+              <select
+                aria-label="กรองสถานะผลสแกน"
+                style={{ width: 220 }}
+                value={filterMode}
+                onChange={(e) => {
+                  setFilterMode(e.target.value as 'all' | 'new' | 'matched' | 'ignored');
+                  setSelectedIds([]);
+                }}
+              >
+                <option value="all">ทั้งหมดที่ใช้งาน ({counts.total - counts.ignoredCount})</option>
+                <option value="new">เฉพาะเครื่องใหม่ ({counts.newCount})</option>
+                <option value="matched">จับคู่ทรัพย์สินเดิมแล้ว ({counts.matchedCount})</option>
+                <option value="ignored">รายการที่ละเว้น ({counts.ignoredCount})</option>
+              </select>
+              {visibleSelectedItems.length > 0 && canWrite && (
+                <>
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={anyBusy}
+                    onClick={() =>
+                      void bulkImportSelected(visibleSelectedItems.map((e) => e.device))
+                    }
+                  >
+                    <Plus size={15} />
+                    {bulkBusy
+                      ? 'กำลังลงทะเบียน…'
+                      : `ลงทะเบียนเครื่องใหม่ที่เลือก (${visibleSelectedItems.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={anyBusy}
+                    onClick={() =>
+                      void bulkIgnoreSelected(visibleSelectedItems.map((e) => e.device))
+                    }
+                  >
+                    <EyeOff size={15} />
+                    ละเว้นที่เลือก ({visibleSelectedItems.length})
+                  </button>
+                </>
+              )}
+            </div>
+
+            {dataQuery.isLoading ? (
+              <LoadingSkeleton />
+            ) : dataQuery.isError ? (
+              <ErrorState retry={() => void dataQuery.refetch()} />
+            ) : !visible.length ? (
+              <EmptyState
+                text={
+                  enriched.length > 0
+                    ? 'ไม่พบอุปกรณ์ในหมวดหมู่หรือเงื่อนไขการค้นหานี้'
+                    : "ยังไม่มีรายการในกล่องตรวจสอบ กด 'เริ่มสแกนวง LAN', 'สแกนสเปกเครื่องนี้' หรือนำเข้าไฟล์ JSON จาก PowerShell Agent"
+                }
+              >
+                {(categoryFilter !== 'all' || search.trim() !== '') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCategoryFilter('all');
+                      setSearch('');
+                      setSelectedIds([]);
+                    }}
+                  >
+                    แสดงอุปกรณ์ทุกหมวดหมู่
+                  </button>
+                )}
+              </EmptyState>
+            ) : (
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style={{ width: 38 }}>
+                        {selectableVisible.length > 0 && canWrite && (
+                          <input
+                            type="checkbox"
+                            aria-label="เลือกอุปกรณ์ใหม่ทั้งหมดในหน้านี้"
+                            checked={allVisibleSelected}
+                            onChange={() => {
+                              if (allVisibleSelected) {
+                                setSelectedIds([]);
+                              } else {
+                                setSelectedIds(
+                                  selectableVisible.map((e) => e.device.id!).filter(Boolean),
+                                );
+                              }
+                            }}
+                          />
+                        )}
+                      </th>
+                      <th>อุปกรณ์ (Hostname / IP / MAC)</th>
+                      <th>ประเภท & สเปก</th>
+                      <th>การจับคู่กับทะเบียนทรัพย์สิน</th>
+                      <th>ออนไลน์ล่าสุด</th>
+                      <th>การดำเนินการ</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(() => {
+                      const renderDeviceRow = ({
+                        device,
+                        match,
+                        changes,
+                      }: (typeof visible)[number]) => {
+                        const isIgnored = device.status === 'Ignored';
+                        const isBusy = bulkBusy || busyId === device.id;
+                        return (
+                          <tr key={device.id}>
+                            <td>
+                              {!match && !isIgnored && canWrite && (
+                                <input
+                                  type="checkbox"
+                                  aria-label={'เลือก ' + (device.hostname || device.ip_address)}
+                                  checked={Boolean(device.id && selectedIds.includes(device.id))}
+                                  onChange={() =>
+                                    device.id &&
+                                    setSelectedIds((prev) =>
+                                      prev.includes(device.id!)
+                                        ? prev.filter((id) => id !== device.id)
+                                        : [...prev, device.id!],
+                                    )
+                                  }
+                                />
+                              )}
+                            </td>
+                            <td style={{ whiteSpace: 'normal', minWidth: 220 }}>
+                              <strong>
+                                {device.hostname ||
+                                  (device.model
+                                    ? device.manufacturer &&
+                                      !device.model
+                                        .toLowerCase()
+                                        .includes(device.manufacturer.toLowerCase())
+                                      ? `${device.manufacturer} ${device.model}`
+                                      : device.model
+                                    : device.ip_address) ||
+                                  'ไม่ทราบชื่อเครื่อง'}
+                              </strong>
+                              <div className="muted" style={{ fontSize: 12 }}>
+                                {device.ip_address && <span>IP: {device.ip_address}</span>}
+                                {device.mac_address && <span> · MAC: {device.mac_address}</span>}
+                              </div>
+                              <div className="muted" style={{ fontSize: 12 }}>
+                                {[
+                                  device.manufacturer,
+                                  device.model,
+                                  device.serial_number ? `S/N: ${device.serial_number}` : '',
+                                  device.domain ? `Domain: ${device.domain}` : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ') || t(device.source)}
+                              </div>
+                            </td>
+                            <td style={{ whiteSpace: 'normal', minWidth: 200 }}>
+                              <StatusBadge value={device.it_type || 'Other'} />{' '}
+                              <span className="badge slate">{t(device.source)}</span>
+                              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                                {[device.operating_system, device.cpu, device.ram, device.storage]
+                                  .filter(Boolean)
+                                  .join(' · ') ||
+                                  (device.open_ports ? `Ports: ${device.open_ports}` : '—')}
+                              </div>
+                            </td>
+                            <td style={{ whiteSpace: 'normal', minWidth: 220 }}>
+                              {isIgnored ? (
+                                <StatusBadge value="Ignored" />
+                              ) : match ? (
+                                <div>
+                                  <Link className="record-link" to={'/assets/' + match.asset.id}>
+                                    {match.asset.code} · {match.asset.name}
+                                  </Link>
+                                  <div className="muted" style={{ fontSize: 12 }}>
+                                    จับคู่ด้วย {fieldLabel(match.matchedBy, byKey.assets.fields)}
+                                    {changes.length > 0 ? (
+                                      <span
+                                        style={{
+                                          color: 'var(--status-maintenance)',
+                                          fontWeight: 600,
+                                        }}
+                                      >
+                                        {' '}
+                                        · มีข้อมูลเปลี่ยน {changes.length} ช่อง
+                                      </span>
+                                    ) : (
+                                      <span style={{ color: 'var(--status-active)' }}>
+                                        {' '}
+                                        · ข้อมูลตรงกันแล้ว
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="badge blue">เครื่องใหม่ · ยังไม่ลงทะเบียน</span>
+                              )}
+                            </td>
+                            <td>{formatDate(device.last_seen_at, true)}</td>
+                            <td>
+                              <div className="actions">
+                                <button type="button" onClick={() => setInspecting(device)}>
+                                  <Cpu size={14} />
+                                  รายละเอียด
+                                </button>
+                                {!isIgnored && canWrite && !match && (
+                                  <button
+                                    type="button"
+                                    className="primary"
+                                    disabled={isBusy}
+                                    onClick={() => void importAsNewAsset(device, false)}
+                                  >
+                                    <Plus size={14} />
+                                    ลงทะเบียนใหม่
+                                  </button>
+                                )}
+                                {!isIgnored && canWrite && match && changes.length > 0 && (
+                                  <button
+                                    type="button"
+                                    className="primary"
+                                    disabled={isBusy}
+                                    onClick={() =>
+                                      void updateExistingAsset(device, match.asset, false)
+                                    }
+                                  >
+                                    <CheckCircle2 size={14} />
+                                    อัปเดตข้อมูล
+                                  </button>
+                                )}
+                                {canWrite && (
+                                  <button
+                                    type="button"
+                                    className="icon-button"
+                                    title={isIgnored ? 'นำกลับมารอตรวจสอบ' : 'ละเว้นอุปกรณ์นี้'}
+                                    aria-label={isIgnored ? 'ยกเลิกละเว้น' : 'ละเว้น'}
+                                    disabled={isBusy}
+                                    onClick={() => void toggleIgnore(device)}
+                                  >
+                                    {isIgnored ? <Eye size={16} /> : <EyeOff size={16} />}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      };
+
+                      if (categoryFilter === 'all') {
+                        return groupedVisible.map((group) => (
+                          <Fragment key={group.key}>
+                            <tr className="discovery-group-row">
+                              <td colSpan={6}>
+                                <div className="discovery-group-bar">
+                                  <span className="discovery-group-title">
+                                    <CategoryIcon category={group.key} size={16} />
+                                    <span>{group.label}</span>
+                                    <span className="discovery-group-sub">({group.subtitle})</span>
+                                    <span className="badge slate">{group.items.length} รายการ</span>
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="discovery-group-link"
+                                    onClick={() => {
+                                      setCategoryFilter(group.key);
+                                      setSelectedIds([]);
+                                    }}
+                                  >
+                                    ดูเฉพาะหมวดนี้
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                            {group.items.map(renderDeviceRow)}
+                          </Fragment>
+                        ));
+                      }
+
+                      return visible.map(renderDeviceRow);
+                    })()}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </>
+      ) : (
+        <section className="panel padded">
+          <div className="section-heading">
+            <div className="actions">
+              <Terminal size={19} />
+              <h2>เก็บสเปกเครื่อง Windows อัตโนมัติ (CPU / RAM / SSD / Serial / OS / ซอฟต์แวร์)</h2>
+            </div>
+            {ifaceQuery.data && (
+              <a className="button primary" href="/api/lan/agent-script" download="collect-windows-asset.ps1">
+                <Download size={16} />
+                ดาวน์โหลด collect-windows-asset.ps1
+              </a>
+            )}
+          </div>
+          <p className="muted">
+            ไฟล์สคริปต์อยู่ที่ <code>scripts/collect-windows-asset.ps1</code> ไม่ต้องติดตั้งโปรแกรมเสริมบนเครื่องพนักงาน
+            สามารถเลือกวิธีเก็บข้อมูลได้ตามโครงสร้างเครือข่ายขององค์กร:
+          </p>
+
+          <div className="agent-cards">
+            <article className="agent-card">
+              <h3>
+                1. ส่งข้อมูลเข้าเครื่อง IT ในวง LAN (โหมดเปิดด้วย <code>npm run local:lan</code>)
+              </h3>
+              <p className="muted">รันบนเครื่องพนักงานแต่ละเครื่อง หรือใส่ใน GPO Logon Script เพื่อส่งข้อมูลเข้า Agent Inbox อัตโนมัติ</p>
+              <pre>{`powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -Endpoint "${localEndpoint}"`}</pre>
+              <button
+                type="button"
+                onClick={() =>
+                  void copyText(
+                    `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -Endpoint "${localEndpoint}"`,
+                  )
+                }
+              >
+                <Copy size={14} /> คัดลอกคำสั่ง
+              </button>
+            </article>
+
+            <article className="agent-card">
+              <h3>2. กวาดสแกนทุกเครื่องใน Windows Active Directory จากเครื่อง IT เครื่องเดียว</h3>
+              <p className="muted">สำหรับองค์กรที่ใช้ Windows Domain + เปิด WinRM (รันด้วยสิทธิ์ Domain Admin)</p>
+              <pre>{`powershell.exe -ExecutionPolicy Bypass -File ".\\scripts\\collect-windows-asset.ps1" -FromAD -Endpoint "${localEndpoint}"`}</pre>
+              <button
+                type="button"
+                onClick={() =>
+                  void copyText(
+                    `powershell.exe -ExecutionPolicy Bypass -File ".\\scripts\\collect-windows-asset.ps1" -FromAD -Endpoint "${localEndpoint}"`,
+                  )
+                }
+              >
+                <Copy size={14} /> คัดลอกคำสั่ง
+              </button>
+            </article>
+
+            <article className="agent-card">
+              <h3>3. ส่งเข้า Supabase Cloud อัตโนมัติ (แนะนำสำหรับองค์กรหลายสาขา / WFH)</h3>
+              <p className="muted">ส่งผ่าน Edge Function <code>supabase/functions/agent-ingest</code> ด้วย Write-only Token ที่ปลอดภัย</p>
+              <pre>{`powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "\\\\SERVER\\netlogon\\collect-windows-asset.ps1" -Endpoint "https://YOUR_PROJECT.supabase.co/functions/v1/agent-ingest" -Token "YOUR_AGENT_INGEST_TOKEN"`}</pre>
+              <button
+                type="button"
+                onClick={() =>
+                  void copyText(
+                    `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "\\\\SERVER\\netlogon\\collect-windows-asset.ps1" -Endpoint "https://YOUR_PROJECT.supabase.co/functions/v1/agent-ingest" -Token "YOUR_AGENT_INGEST_TOKEN"`,
+                  )
+                }
+              >
+                <Copy size={14} /> คัดลอกคำสั่ง
+              </button>
+            </article>
+
+            <article className="agent-card">
+              <h3>4. โหมดออฟไลน์ส่งออกเป็นไฟล์ JSON (สำหรับเครื่องในไลน์ผลิตที่แยกเครือข่าย)</h3>
+              <p className="muted">รันเก็บไฟล์ใส่แฟลชไดรฟ์ แล้วกดปุ่ม "นำเข้าไฟล์ JSON" ด้านบน</p>
+              <pre>{`powershell.exe -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -OutFile ".\\pc-inventory.json"`}</pre>
+              <button
+                type="button"
+                onClick={() =>
+                  void copyText(
+                    `powershell.exe -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -OutFile ".\\pc-inventory.json"`,
+                  )
+                }
+              >
+                <Copy size={14} /> คัดลอกคำสั่ง
+              </button>
+            </article>
+          </div>
+        </section>
+      )}
+
+      {inspectingItem && (
+        <Modal
+          title={`ข้อมูลเครื่อง · ${inspectingItem.device.hostname || inspectingItem.device.ip_address}`}
+          onClose={() => setInspecting(null)}
+          busy={anyBusy}
+        >
+          <dl className="definition-grid">
+            <div><dt>Hostname</dt><dd>{inspectingItem.device.hostname || '—'}</dd></div>
+            <div><dt>IP Address</dt><dd>{inspectingItem.device.ip_address || '—'}</dd></div>
+            <div><dt>MAC Address</dt><dd>{inspectingItem.device.mac_address || '—'}</dd></div>
+            <div><dt>Serial Number</dt><dd>{inspectingItem.device.serial_number || '—'}</dd></div>
+            <div><dt>ผู้ผลิต / รุ่น</dt><dd>{[inspectingItem.device.manufacturer, inspectingItem.device.model].filter(Boolean).join(' ') || '—'}</dd></div>
+            <div><dt>ประเภทอุปกรณ์</dt><dd>{t(inspectingItem.device.it_type || 'Other')}</dd></div>
+            <div><dt>ระบบปฏิบัติการ</dt><dd>{[inspectingItem.device.operating_system, inspectingItem.device.os_version].filter(Boolean).join(' · ') || '—'}</dd></div>
+            <div><dt>CPU</dt><dd>{inspectingItem.device.cpu || '—'}</dd></div>
+            <div><dt>RAM</dt><dd>{inspectingItem.device.ram || '—'}</dd></div>
+            <div><dt>พื้นที่จัดเก็บข้อมูล</dt><dd>{inspectingItem.device.storage || '—'}</dd></div>
+            <div><dt>GPU</dt><dd>{inspectingItem.device.gpu || '—'}</dd></div>
+            <div><dt>โดเมน / ผู้ใช้ล่าสุด</dt><dd>{[inspectingItem.device.domain, inspectingItem.device.logged_in_user].filter(Boolean).join(' · ') || '—'}</dd></div>
+            <div><dt>Antivirus</dt><dd>{inspectingItem.device.antivirus || '—'}</dd></div>
+            <div><dt>พอร์ตที่เปิดอยู่</dt><dd>{inspectingItem.device.open_ports || '—'}</dd></div>
+          </dl>
+
+          {inspectingItem.match && inspectingItem.changes.length > 0 && (
+            <div style={{ marginTop: 18 }}>
+              <h3>ความเปลี่ยนแปลงเทียบกับ {inspectingItem.match.asset.code}</h3>
+              <div className="audit-diff">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>ฟิลด์</th>
+                      <th>ค่าในทะเบียนเดิม</th>
+                      <th>ค่าที่สแกนพบใหม่</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {inspectingItem.changes.map((c) => (
+                      <tr key={c.field}>
+                        <td><strong>{fieldLabel(c.field, byKey.assets.fields)}</strong></td>
+                        <td className="diff-old">{c.before}</td>
+                        <td className="diff-new">{c.after}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {inspectingItem.device.installed_software && inspectingItem.device.installed_software.length > 0 && (
+            <div style={{ marginTop: 18 }}>
+              <h3>ซอฟต์แวร์ที่ติดตั้ง ({inspectingItem.device.installed_software.length} รายการ)</h3>
+              <div className="table-scroll" style={{ maxHeight: 200, border: '1px solid var(--border)', borderRadius: 6 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>ชื่อซอฟต์แวร์</th>
+                      <th>รุ่น</th>
+                      <th>ผู้พัฒนา</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {inspectingItem.device.installed_software.map((sw, idx) => (
+                      <tr key={sw.name + idx}>
+                        <td>{sw.name}</td>
+                        <td>{sw.version || '—'}</td>
+                        <td>{sw.publisher || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {canWrite && (
+                <label className="check-row" style={{ marginTop: 10 }}>
+                  <input
+                    type="checkbox"
+                    checked={syncSoftware}
+                    onChange={(e) => setSyncSoftware(e.target.checked)}
+                  />
+                  บันทึกรายการซอฟต์แวร์เหล่านี้เข้าแท็บ "การติดตั้งซอฟต์แวร์" ของทรัพย์สินด้วย
+                </label>
+              )}
+            </div>
+          )}
+
+          <div className="form-actions">
+            <button type="button" onClick={() => setInspecting(null)}>
+              ปิด
+            </button>
+            {canWrite && !inspectingItem.match && (
+              <button
+                type="button"
+                className="primary"
+                disabled={anyBusy}
+                onClick={() => void importAsNewAsset(inspectingItem.device, syncSoftware)}
+              >
+                <Plus size={15} />
+                ลงทะเบียนเป็นทรัพย์สินใหม่
+              </button>
+            )}
+            {canWrite && inspectingItem.match && (
+              <button
+                type="button"
+                className="primary"
+                disabled={anyBusy}
+                onClick={() =>
+                  void updateExistingAsset(inspectingItem.device, inspectingItem.match!.asset, syncSoftware)
+                }
+              >
+                <CheckCircle2 size={15} />
+                อัปเดตข้อมูลทรัพย์สิน {inspectingItem.match.asset.code}
+              </button>
+            )}
+          </div>
+        </Modal>
+      )}
+    </>
+  );
+}
