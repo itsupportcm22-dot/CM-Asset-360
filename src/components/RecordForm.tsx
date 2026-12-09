@@ -1,0 +1,427 @@
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { useForm } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { format } from 'date-fns';
+import { ChevronDown, Search } from 'lucide-react';
+import type { Field, Module, Row, Value } from '../types/domain';
+import { get, list } from '../services/data';
+import { usePriorities } from '../services/settings';
+import { schemaFor } from '../lib/validation';
+import { ConfirmDialog, Modal } from './ui';
+import { t } from '../lib/locale';
+import { AssetSpecAutofill } from './AssetSpecAutofill';
+
+export function ReferenceSelect({
+  field,
+  value,
+  onChange,
+  filters,
+}: {
+  field: Field;
+  value: string;
+  onChange: (v: string) => void;
+  filters?: Record<string, string>;
+}) {
+  const [search, setSearch] = useState('');
+  const [debounced, setDebounced] = useState('');
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(search.trim()), 250);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const activeFilters = useMemo(() => {
+    if (!filters) return undefined;
+    const cleaned = Object.fromEntries(Object.entries(filters).filter(([, v]) => Boolean(v)));
+    return Object.keys(cleaned).length ? cleaned : undefined;
+  }, [filters]);
+
+  const { data, isError } = useQuery({
+    queryKey: ['ref', field.ref, debounced, activeFilters],
+    queryFn: () =>
+      list(field.ref!, { size: 100, search: debounced, filters: activeFilters, sort: 'created_at' }),
+    staleTime: 60000,
+  });
+
+  const missingSelected = Boolean(value && data && !data.rows.some((r) => r.id === value));
+  const selectedQuery = useQuery({
+    queryKey: ['ref-selected', field.ref, value],
+    queryFn: () => get(field.ref!, value),
+    enabled: missingSelected,
+    staleTime: 120000,
+  });
+
+  const labelFor = (row: Row) =>
+    field.ref === 'roles'
+      ? t(String(row.name))
+      : row.code && row.name
+        ? `${row.code} · ${row.name}`
+        : String(row.name ?? row.code ?? row.description ?? row.id);
+
+  return (
+    <div className="reference">
+      <div className="reference-search">
+        <Search size={14} />
+        <input
+          aria-label={'ค้นหา' + field.label}
+          placeholder="พิมพ์เพื่อกรองตัวเลือก…"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+      </div>
+      <select
+        required={field.required}
+        aria-label={field.label}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        <option value="">เลือก {field.label}</option>
+        {missingSelected && (
+          <option value={value}>
+            {selectedQuery.data ? labelFor(selectedQuery.data) : 'กำลังโหลดรายการที่เลือก…'}
+          </option>
+        )}
+        {data?.rows.map((row) => (
+          <option value={row.id} key={row.id}>
+            {labelFor(row)}
+          </option>
+        ))}
+      </select>
+      {isError && <small className="field-error">โหลดตัวเลือกไม่สำเร็จ</small>}
+    </div>
+  );
+}
+
+const assetLocationKeys = new Set([
+  'company_id',
+  'site_id',
+  'building_id',
+  'floor',
+  'location_id',
+  'department_id',
+  'employee_id',
+  'custodian_id',
+]);
+const assetPurchaseKeys = new Set([
+  'purchase_date',
+  'purchase_price',
+  'po_number',
+  'invoice_number',
+  'vendor_id',
+  'supplier',
+  'acquisition_method',
+  'warranty_start',
+  'warranty_end',
+  'warranty_provider',
+  'warranty_notes',
+]);
+const assetItKeys = new Set([
+  'it_type',
+  'hostname',
+  'ip_address',
+  'mac_address',
+  'operating_system',
+  'os_version',
+  'cpu',
+  'ram',
+  'storage',
+  'gpu',
+  'domain',
+  'antivirus',
+  'remote_support_id',
+]);
+const forbiddenDirectAssetStatuses = new Set(['assigned', 'loaned', 'retired', 'disposed']);
+
+function safeDatetimeLocal(value: Value | undefined): string {
+  if (!value) return '';
+  const d = new Date(String(value));
+  return Number.isNaN(d.getTime()) ? '' : format(d, "yyyy-MM-dd'T'HH:mm");
+}
+
+export function RecordForm({
+  module,
+  record,
+  defaults,
+  onSubmit,
+  onClose,
+  busy,
+  children,
+}: {
+  module: Module;
+  record?: Row;
+  defaults?: Record<string, Value>;
+  onSubmit: (data: Record<string, Value | undefined>) => Promise<void>;
+  onClose: () => void;
+  busy: boolean;
+  children?: ReactNode;
+}) {
+  const fields = useMemo(
+    () =>
+      module.fields.filter(
+        (f) =>
+          !f.readonly &&
+          !(
+            record &&
+            module.key === 'assets' &&
+            [
+              'employee_id',
+              'custodian_id',
+              'location_id',
+              'department_id',
+              'site_id',
+              'building_id',
+            ].includes(f.key)
+          ),
+      ),
+    [module.fields, module.key, record],
+  );
+
+  const defaultValues = useMemo(
+    () =>
+      Object.fromEntries(
+        fields.map((f) => {
+          const value =
+            record?.[f.key] ??
+            defaults?.[f.key] ??
+            (f.type === 'boolean' ? true : f.required ? (f.options?.[0] ?? '') : '');
+          return [f.key, f.type === 'datetime-local' ? safeDatetimeLocal(value) : value];
+        }),
+      ),
+    [fields, record, defaults],
+  );
+
+  const {
+    register,
+    handleSubmit,
+    setValue,
+    watch,
+    formState: { errors, isDirty },
+  } = useForm({ resolver: zodResolver(schemaFor({ ...module, fields })), defaultValues });
+
+  const hasItData = Boolean(
+    record?.it_type || record?.hostname || record?.ip_address || record?.mac_address,
+  );
+  const [showItSpecs, setShowItSpecs] = useState(hasItData);
+  const [confirmClose, setConfirmClose] = useState(false);
+
+  // Auto-expand IT specs section if a validation error exists inside it so errors are never hidden.
+  useEffect(() => {
+    if (!showItSpecs && Object.keys(errors).some((k) => assetItKeys.has(k))) {
+      setShowItSpecs(true);
+    }
+  }, [errors, showItSpecs]);
+
+  function requestClose() {
+    if (busy) return;
+    if (isDirty) setConfirmClose(true);
+    else onClose();
+  }
+
+  function handleFieldChange(fieldKey: string, nextValue: string) {
+    setValue(fieldKey, nextValue, { shouldValidate: true, shouldDirty: true });
+    // Clear dependent child dropdowns when a parent hierarchy field changes.
+    if (fieldKey === 'company_id') {
+      setValue('site_id', '', { shouldDirty: true });
+      setValue('building_id', '', { shouldDirty: true });
+      setValue('location_id', '', { shouldDirty: true });
+    } else if (fieldKey === 'site_id') {
+      setValue('building_id', '', { shouldDirty: true });
+      setValue('location_id', '', { shouldDirty: true });
+    } else if (fieldKey === 'building_id') {
+      setValue('location_id', '', { shouldDirty: true });
+    } else if (fieldKey === 'category_id') {
+      setValue('subcategory_id', '', { shouldDirty: true });
+    } else if (fieldKey === 'brand_id') {
+      setValue('model_id', '', { shouldDirty: true });
+    }
+  }
+
+  // Auto-populate SLA targets from the `priorities` master table when creating a Work Order.
+  const prioritiesQuery = usePriorities();
+  const watchedPriority = String(watch('priority') ?? '');
+  useEffect(() => {
+    if (module.key !== 'work_orders' || record || !watchedPriority || !prioritiesQuery.data) return;
+    const rule = prioritiesQuery.data[watchedPriority];
+    if (!rule) return;
+    setValue('response_hours', rule.response_hours);
+    setValue('resolution_hours', rule.resolution_hours);
+  }, [module.key, record, watchedPriority, prioritiesQuery.data, setValue]);
+
+  // Watch parent hierarchy values for smart cascading dropdown filters.
+  const watchedCompany = String(watch('company_id') ?? '');
+  const watchedSite = String(watch('site_id') ?? '');
+  const watchedBuilding = String(watch('building_id') ?? '');
+  const watchedCategory = String(watch('category_id') ?? '');
+  const watchedBrand = String(watch('brand_id') ?? '');
+
+  function cascadeFiltersFor(field: Field): Record<string, string> | undefined {
+    if (field.key === 'site_id' && watchedCompany) return { company_id: watchedCompany };
+    if (field.key === 'building_id' && watchedSite) return { site_id: watchedSite };
+    if (field.key === 'department_id' && watchedSite) return { site_id: watchedSite };
+    if (field.key === 'location_id' && watchedBuilding) return { building_id: watchedBuilding };
+    if (field.key === 'subcategory_id' && watchedCategory) return { category_id: watchedCategory };
+    if (field.key === 'model_id' && watchedBrand) return { brand_id: watchedBrand };
+    return undefined;
+  }
+
+  function renderField(field: Field) {
+    let selectOptions = field.options;
+    if (module.key === 'assets' && record && field.key === 'status' && selectOptions) {
+      const currentStatus = String(record.status ?? '');
+      selectOptions = selectOptions.filter(
+        (opt) => opt === currentStatus || !forbiddenDirectAssetStatuses.has(opt),
+      );
+    }
+
+    return (
+      <label className={field.type === 'textarea' ? 'full' : ''} key={field.key}>
+        {field.label}
+        {field.required && <span className="required"> *</span>}
+        {field.ref ? (
+          <ReferenceSelect
+            field={field}
+            value={String(watch(field.key) ?? '')}
+            filters={cascadeFiltersFor(field)}
+            onChange={(v) => handleFieldChange(field.key, v)}
+          />
+        ) : field.type === 'textarea' ? (
+          <textarea rows={3} {...register(field.key)} />
+        ) : selectOptions ? (
+          <select {...register(field.key)}>
+            {!field.required && <option value="">ไม่ระบุ</option>}
+            {selectOptions.map((o) => (
+              <option key={o} value={o}>
+                {t(o)}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <input
+            type={field.type === 'boolean' ? 'checkbox' : (field.type ?? 'text')}
+            step={field.type === 'number' ? 'any' : undefined}
+            {...register(field.key)}
+          />
+        )}
+        {errors[field.key] && (
+          <small className="field-error">{String(errors[field.key]?.message)}</small>
+        )}
+      </label>
+    );
+  }
+
+  const isAssetForm = module.key === 'assets';
+  const basicAssetFields = isAssetForm
+    ? fields.filter(
+        (f) => !assetLocationKeys.has(f.key) && !assetPurchaseKeys.has(f.key) && !assetItKeys.has(f.key),
+      )
+    : fields;
+  const locationAssetFields = isAssetForm ? fields.filter((f) => assetLocationKeys.has(f.key)) : [];
+  const purchaseAssetFields = isAssetForm ? fields.filter((f) => assetPurchaseKeys.has(f.key)) : [];
+  const itAssetFields = isAssetForm ? fields.filter((f) => assetItKeys.has(f.key)) : [];
+
+  return (
+    <>
+      <Modal
+        title={(record ? 'แก้ไข' : 'เพิ่ม') + module.singular}
+        onClose={requestClose}
+        busy={busy}
+      >
+      <form
+        onSubmit={handleSubmit((data) => {
+          const values = { ...data } as Record<string, Value>;
+          for (const field of fields) {
+            if (field.type === 'datetime-local' && values[field.key])
+              values[field.key] =
+                record?.[field.key] && values[field.key] === defaultValues[field.key]
+                  ? String(record[field.key])
+                  : new Date(String(values[field.key])).toISOString();
+          }
+          return onSubmit(values);
+        })}
+      >
+        {isAssetForm ? (
+          <div className="form-sections">
+            <AssetSpecAutofill
+              currentName={String(watch('name') ?? '')}
+              currentDescription={String(watch('description') ?? '')}
+              onApply={(autofillValues) => {
+                const editableKeys = new Set(fields.map((f) => f.key));
+                for (const [key, val] of Object.entries(autofillValues)) {
+                  if (editableKeys.has(key)) {
+                    setValue(key, val, { shouldValidate: true, shouldDirty: true });
+                  }
+                }
+                setShowItSpecs(true);
+              }}
+            />
+            <section className="form-section">
+              <h3 className="form-section-title">1. ข้อมูลหลักของทรัพย์สิน</h3>
+              <div className="form-grid">{basicAssetFields.map(renderField)}</div>
+            </section>
+            {locationAssetFields.length > 0 && (
+              <section className="form-section">
+                <h3 className="form-section-title">2. ที่ตั้งและผู้รับผิดชอบ</h3>
+                <div className="form-grid">{locationAssetFields.map(renderField)}</div>
+              </section>
+            )}
+            {purchaseAssetFields.length > 0 && (
+              <section className="form-section">
+                <h3 className="form-section-title">
+                  {locationAssetFields.length > 0 ? '3.' : '2.'} การจัดซื้อและการรับประกัน
+                </h3>
+                <div className="form-grid">{purchaseAssetFields.map(renderField)}</div>
+              </section>
+            )}
+            {itAssetFields.length > 0 && (
+              <section className="form-section">
+                <button
+                  type="button"
+                  className="section-toggle"
+                  aria-expanded={showItSpecs}
+                  onClick={() => setShowItSpecs((v) => !v)}
+                >
+                  <span>
+                    {locationAssetFields.length > 0 ? '4.' : '3.'} ข้อมูลเฉพาะอุปกรณ์ไอที (IP / MAC /
+                    สเปกเครื่อง)
+                  </span>
+                  <ChevronDown
+                    size={16}
+                    style={{
+                      transform: showItSpecs ? 'rotate(180deg)' : 'none',
+                      transition: 'transform 0.15s',
+                    }}
+                  />
+                </button>
+                {showItSpecs && <div className="form-grid">{itAssetFields.map(renderField)}</div>}
+              </section>
+            )}
+          </div>
+        ) : (
+          <div className="form-grid">{fields.map(renderField)}</div>
+        )}
+        {children}
+        <div className="form-actions">
+          <button type="button" onClick={onClose} disabled={busy}>
+            ยกเลิก
+          </button>
+          <button className="primary" disabled={busy}>
+            {busy ? 'กำลังบันทึก…' : 'บันทึก' + module.singular.toLowerCase()}
+          </button>
+        </div>
+      </form>
+    </Modal>
+    {confirmClose && (
+      <ConfirmDialog
+        title="ยกเลิกการแก้ไขที่ยังไม่บันทึก?"
+        message="คุณมีการแก้ไขข้อมูลในฟอร์มนี้ หากปิดหน้าต่าง ข้อมูลที่กรอกไว้จะไม่ถูกบันทึก"
+        onClose={() => setConfirmClose(false)}
+        onConfirm={() => {
+          setConfirmClose(false);
+          onClose();
+        }}
+      />
+    )}
+    </>
+  );
+}

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="th">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta
+      name="description"
+      content="ระบบจัดการทรัพย์สินองค์กร งานซ่อมบำรุง คลังอะไหล่ ซอฟต์แวร์ และมอนิเตอร์เครือข่ายไอทีครบวงจร"
+    />
+    <meta name="theme-color" content="#132b46" />
+    <script>
+      (() => {
+        let savedTheme, savedPalette, savedDensity, savedSidebar;
+        try {
+          savedTheme = localStorage.getItem('cm-asset-360-theme');
+          savedPalette = localStorage.getItem('cm-asset-360-palette');
+          savedDensity = localStorage.getItem('cm-asset-360-density');
+          savedSidebar = localStorage.getItem('cm-asset-360-sidebar-rail');
+        } catch {}
+        const root = document.documentElement;
+        root.dataset.theme =
+          savedTheme === 'dark' || savedTheme === 'light'
+            ? savedTheme
+            : matchMedia('(prefers-color-scheme: dark)').matches
+              ? 'dark'
+              : 'light';
+        root.dataset.palette =
+          savedPalette === 'arctic' || savedPalette === 'paper' || savedPalette === 'minimal'
+            ? savedPalette
+            : 'navy';
+        root.dataset.density =
+          savedDensity === 'compact' || savedDensity === 'spacious'
+            ? savedDensity
+            : 'comfortable';
+        root.dataset.sidebar = savedSidebar === 'collapsed' ? 'collapsed' : 'expanded';
+      })();
+    </script>
+    <link rel="icon" type="image/png" href="/company-logo.png" />
+    <link rel="apple-touch-icon" href="/company-logo.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link
+      rel="preload"
+      href="/fonts/sarabun/Sarabun-Regular.ttf"
+      as="font"
+      type="font/ttf"
+      crossorigin
+    />
+    <title>CM Asset 360 · ระบบจัดการทรัพย์สิน</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,535 @@
+import { useQuery } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
+import { addDays, format } from 'date-fns';
+import {
+  ArrowRight,
+  ArrowUpRight,
+  Boxes,
+  CheckCircle2,
+  UserCheck,
+  Wrench,
+  ClipboardList,
+  CalendarClock,
+  PackageOpen,
+  ShieldAlert,
+  KeyRound,
+  Plus,
+  Radar,
+  Monitor,
+  Hammer,
+} from 'lucide-react';
+import {
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  Tooltip,
+  ResponsiveContainer,
+  PieChart,
+  Pie,
+  Cell,
+  CartesianGrid,
+} from 'recharts';
+import { PageHeader, MetricCard, StatusBadge, LoadingSkeleton, ErrorState } from '../components/ui';
+import { list, localToday, rpc } from '../services/data';
+import { loadLocal } from '../services/local-store';
+import { isDemo } from '../lib/supabase';
+import { useAuth } from '../app/auth';
+import { can } from '../lib/permissions';
+import Analytics from '../components/Analytics';
+import type { Row } from '../types/domain';
+import { formatDate, t } from '../lib/locale';
+
+const statusColorMap: Record<string, string> = {
+  active: 'var(--status-active)',
+  assigned: 'var(--status-assigned)',
+  'under maintenance': 'var(--status-maintenance)',
+  'in stock': 'var(--status-stock)',
+  received: 'var(--chart-3)',
+  loaned: 'var(--status-loaned)',
+  damaged: 'var(--status-danger)',
+  lost: 'var(--status-danger)',
+  disposed: 'var(--muted)',
+  retired: 'var(--muted)',
+};
+const fallbackColors = [
+  'var(--chart-1)',
+  'var(--chart-2)',
+  'var(--chart-3)',
+  'var(--chart-4)',
+  'var(--chart-5)',
+];
+
+const heroMetricKeys = [
+  'Total Assets',
+  'Active Assets',
+  'Assigned Assets',
+  'Under Maintenance',
+] as const;
+
+const alertMetricKeys = [
+  'Open Requests',
+  'Open Work Orders',
+  'Overdue PM',
+  'Low Stock',
+  'Warranty Expiring',
+  'License Expiring',
+] as const;
+
+const metricMeta: Record<string, { to?: string; warnWhenPositive?: boolean; dangerWhenPositive?: boolean }> = {
+  'Total Assets': { to: '/assets' },
+  'Active Assets': { to: '/assets?status=active' },
+  'Assigned Assets': { to: '/assets?status=assigned' },
+  'Under Maintenance': { to: '/assets?status=under+maintenance', warnWhenPositive: true },
+  'Open Requests': { to: '/maintenance/requests', warnWhenPositive: true },
+  'Open Work Orders': { to: '/maintenance/work-orders', warnWhenPositive: true },
+  'Overdue PM': { to: '/maintenance/calendar', dangerWhenPositive: true },
+  'Low Stock': { to: '/inventory/low-stock', dangerWhenPositive: true },
+  'Warranty Expiring': { to: '/warranty?__warranty=30', warnWhenPositive: true },
+  'License Expiring': { to: '/licenses', warnWhenPositive: true },
+};
+
+function metricIconFor(key: string) {
+  switch (key) {
+    case 'Total Assets':
+      return <Boxes size={15} />;
+    case 'Active Assets':
+      return <CheckCircle2 size={15} />;
+    case 'Assigned Assets':
+      return <UserCheck size={15} />;
+    case 'Under Maintenance':
+      return <Wrench size={15} />;
+    case 'Open Requests':
+      return <ClipboardList size={14} />;
+    case 'Open Work Orders':
+      return <Hammer size={14} />;
+    case 'Overdue PM':
+      return <CalendarClock size={14} />;
+    case 'Low Stock':
+      return <PackageOpen size={14} />;
+    case 'Warranty Expiring':
+      return <ShieldAlert size={14} />;
+    case 'License Expiring':
+      return <KeyRound size={14} />;
+    default:
+      return <Boxes size={15} />;
+  }
+}
+
+type Summary = {
+  metrics: Record<string, number>;
+  status: { name: string; value: number }[];
+  category: { name: string; value: number }[];
+  requests: Row[];
+  upcoming: Row[];
+  kpi: { mttr: number | null; downtime: number; cost: number };
+};
+
+function settingInt(settings: Row[], name: string, fallback: number): number {
+  const parsed = Number(settings.find((s) => s.name === name)?.value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export default function Dashboard() {
+  const { grants } = useAuth();
+  const query = useQuery({
+    queryKey: ['dashboard'],
+    queryFn: async (): Promise<Summary> => {
+      if (!isDemo) return (await rpc('dashboard_summary')) as Summary;
+      const tables = (await loadLocal()).tables;
+      const assets = tables.assets ?? [];
+      const requests = tables.maintenance_requests ?? [];
+      const workOrders = tables.work_orders ?? [];
+      const pmPlans = tables.pm_plans ?? [];
+      const spareParts = tables.spare_parts ?? [];
+      const licenses = tables.software_licenses ?? [];
+      const warranties = tables.warranties ?? [];
+      const cats = tables.asset_categories ?? [];
+      const settings = tables.system_settings ?? [];
+
+      const warrantyDays = settingInt(settings, 'warranty_warning_days', 30);
+      const licenseDays = settingInt(settings, 'license_warning_days', 30);
+      const today = localToday();
+      const warrantySoon = format(addDays(new Date(), warrantyDays), 'yyyy-MM-dd');
+      const licenseSoon = format(addDays(new Date(), licenseDays), 'yyyy-MM-dd');
+
+      const countStatus = (key: string) => assets.filter((r) => r.status === key).length;
+      const closed = workOrders.filter(
+        (r) =>
+          ['Completed', 'Verified', 'Closed'].includes(String(r.status)) &&
+          r.started_at &&
+          r.finished_at,
+      );
+      const expiringPrimary = assets.filter(
+        (r) =>
+          r.warranty_end &&
+          String(r.warranty_end) >= today &&
+          String(r.warranty_end) <= warrantySoon,
+      ).length;
+      const expiringExtended = warranties.filter(
+        (w) => w.end_date && String(w.end_date) >= today && String(w.end_date) <= warrantySoon,
+      ).length;
+
+      return {
+        metrics: {
+          'Total Assets': assets.length,
+          'Active Assets': countStatus('active'),
+          'Assigned Assets': countStatus('assigned'),
+          'Under Maintenance': countStatus('under maintenance'),
+          'Open Requests': requests.filter(
+            (r) => !['Closed', 'Cancelled', 'Resolved'].includes(String(r.status)),
+          ).length,
+          'Open Work Orders': workOrders.filter(
+            (r) => !['Closed', 'Cancelled', 'Completed', 'Verified'].includes(String(r.status)),
+          ).length,
+          'Overdue PM': pmPlans.filter((r) => r.active && String(r.next_maintenance) < today)
+            .length,
+          'Low Stock': spareParts.filter(
+            (r) => Number(r.quantity) <= Number(r.minimum_quantity),
+          ).length,
+          'Warranty Expiring': expiringPrimary + expiringExtended,
+          'License Expiring': licenses.filter(
+            (r) =>
+              r.expiration_date &&
+              String(r.expiration_date) >= today &&
+              String(r.expiration_date) <= licenseSoon,
+          ).length,
+        },
+        status: [...new Set(assets.map((r) => String(r.status)))].map((name) => ({
+          name,
+          value: countStatus(name),
+        })),
+        category: cats.map((c) => ({
+          name: String(c.name),
+          value: assets.filter((r) => r.category_id === c.id).length,
+        })),
+        requests: [...requests]
+          .sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')))
+          .slice(0, 5),
+        upcoming: [...pmPlans]
+          .filter((p) => p.active)
+          .sort((a, b) =>
+            String(a.next_maintenance ?? '').localeCompare(String(b.next_maintenance ?? '')),
+          )
+          .slice(0, 5),
+        kpi: {
+          mttr: closed.length
+            ? closed.reduce(
+                (n, r) =>
+                  n +
+                  (new Date(String(r.finished_at)).getTime() -
+                    new Date(String(r.started_at)).getTime()) /
+                    3600000,
+                0,
+              ) / closed.length
+            : null,
+          downtime: workOrders.reduce((n, r) => n + Number(r.downtime_hours ?? 0), 0),
+          cost: workOrders.reduce(
+            (n, r) =>
+              n +
+              Number(
+                r.total_cost ??
+                  Number(r.labor_cost ?? 0) + Number(r.repair_cost ?? 0) + Number(r.parts_cost ?? 0),
+              ),
+            0,
+          ),
+        },
+      };
+    },
+  });
+
+  const pendingDiscovered = useQuery({
+    queryKey: ['dashboard-pending-discovered'],
+    enabled: can(grants, 'assets', 'view'),
+    queryFn: async () => {
+      try {
+        const res = await list('discovered_devices', {
+          filters: { status: 'Pending' },
+          size: 1,
+        });
+        return res.count;
+      } catch {
+        return 0;
+      }
+    },
+  });
+
+  if (query.isLoading) return <LoadingSkeleton />;
+  if (query.isError || !query.data) return <ErrorState retry={() => void query.refetch()} />;
+
+  const data = query.data;
+  const today = localToday();
+  const totalAssets = Number(data.metrics['Total Assets'] ?? 0);
+  const pctOfTotal = (val: number) =>
+    totalAssets > 0 ? `${Math.round((val / totalAssets) * 100)}% ของทรัพย์สินทั้งหมด` : 'ยังไม่มีข้อมูล';
+
+  return (
+    <>
+      <PageHeader
+        title="ภาพรวมการดำเนินงาน"
+        description="ภาพรวมทรัพย์สินและงานซ่อมบำรุงในหน้าเดียว"
+        breadcrumbs={[{ label: 'แดชบอร์ดภาพรวม' }]}
+      >
+        {can(grants, 'assets', 'view') && (
+          <Link className="button" to="/monitor">
+            <Monitor size={16} />
+            มอนิเตอร์คอมพิวเตอร์
+          </Link>
+        )}
+        {can(grants, 'maintenance_requests', 'create') && (
+          <Link className="button" to="/maintenance/requests/new">
+            <Wrench size={16} />
+            แจ้งปัญหา
+          </Link>
+        )}
+        {can(grants, 'assets', 'create') && (
+          <Link className="button primary" to="/assets/new">
+            <Plus size={17} />
+            ลงทะเบียนทรัพย์สิน
+          </Link>
+        )}
+      </PageHeader>
+      {(pendingDiscovered.data ?? 0) > 0 && (
+        <div className="pending-discovery-bar panel">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Radar size={18} />
+            <span>
+              พบอุปกรณ์ใหม่จาก <strong>สแกนวง LAN / PowerShell Agent</strong> รอตรวจสอบ{' '}
+              <strong>{pendingDiscovered.data}</strong> รายการ
+            </span>
+          </div>
+          <Link className="button primary" to="/lan-discovery">
+            ตรวจสอบและลงทะเบียน →
+          </Link>
+        </div>
+      )}
+      <div className="overview-note">
+        <span className="live-dot" />
+        ข้อมูลภาพรวม ณ วันที่{' '}
+        <span>
+          {new Date().toLocaleDateString('th-TH', {
+            day: 'numeric',
+            month: 'long',
+            year: 'numeric',
+          })}
+        </span>
+      </div>
+      {/* Tier 1: Primary Asset Overview (Architectural Neutral Cards + Proportion Bars) */}
+      <div className="metrics metrics-hero">
+        {heroMetricKeys.map((label) => {
+          const value = Number(data.metrics[label] ?? 0);
+          const meta = metricMeta[label];
+          const tone =
+            label === 'Active Assets'
+              ? 'ok'
+              : meta?.warnWhenPositive && value > 0
+                ? 'warn'
+                : 'default';
+          const progress =
+            label === 'Active Assets' || label === 'Assigned Assets'
+              ? totalAssets > 0
+                ? Math.round((value / totalAssets) * 100)
+                : 0
+              : undefined;
+          const hint =
+            label === 'Total Assets'
+              ? 'ทรัพย์สินทั้งหมดในขอบเขตสิทธิ์ของคุณ'
+              : label === 'Under Maintenance'
+                ? value > 0
+                  ? 'กำลังดำเนินการซ่อมบำรุง'
+                  : 'ทุกเครื่องพร้อมใช้งานปกติ'
+                : pctOfTotal(value);
+          return (
+            <MetricCard
+              key={label}
+              label={label}
+              value={value}
+              tone={tone}
+              progress={progress}
+              to={meta?.to}
+              icon={metricIconFor(label)}
+              hint={hint}
+            />
+          );
+        })}
+      </div>
+
+      {/* Tier 2: Unified Architectural Hairline Ledger for Operational Alerts */}
+      <section className="ops-ledger" aria-label="รายการที่ต้องติดตามและแจ้งเตือน">
+        {alertMetricKeys.map((label) => {
+          const value = Number(data.metrics[label] ?? 0);
+          const meta = metricMeta[label];
+          const state =
+            meta?.dangerWhenPositive && value > 0
+              ? 'danger'
+              : meta?.warnWhenPositive && value > 0
+                ? 'warn'
+                : 'ok';
+          return (
+            <Link key={label} to={meta?.to ?? '/dashboard'} className={'ops-cell ops-' + state}>
+              <div className="ops-cell-top">
+                <span className="ops-cell-label">
+                  <i className={'metric-dot dot-' + state} aria-hidden="true" />
+                  {t(label)}
+                </span>
+                <span className="ops-cell-icon" aria-hidden="true">
+                  {metricIconFor(label)}
+                </span>
+              </div>
+              <div className="ops-cell-bottom">
+                <strong>{value}</strong>
+                <span className="ops-cell-action">
+                  {value === 0 ? 'ปกติ' : 'ตรวจสอบ'}
+                  <ArrowRight size={13} className="m-arrow" />
+                </span>
+              </div>
+            </Link>
+          );
+        })}
+      </section>
+      <div className="chart-grid">
+        <section className="panel padded">
+          <div className="section-heading">
+            <h2>ภาพรวมทรัพย์สิน</h2>
+            <span className="muted">แยกตามหมวดหมู่</span>
+          </div>
+          <div className="chart">
+            <ResponsiveContainer
+              width="100%"
+              height={Math.max(195, data.category.length * 32 + 28)}
+            >
+              <BarChart data={data.category} layout="vertical" margin={{ left: 4, right: 20 }}>
+                <CartesianGrid strokeDasharray="3 3" horizontal={false} />
+                <XAxis type="number" allowDecimals={false} tick={{ fontSize: 11 }} />
+                <YAxis
+                  type="category"
+                  dataKey="name"
+                  width={168}
+                  tick={{ fontSize: 11.5 }}
+                  tickFormatter={(v: string) => (v.length > 26 ? v.slice(0, 25) + '…' : v)}
+                />
+                <Tooltip />
+                <Bar
+                  isAnimationActive={false}
+                  dataKey="value"
+                  name="จำนวน"
+                  fill="var(--chart-1)"
+                  radius={[0, 5, 5, 0]}
+                  barSize={17}
+                />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </section>
+        <section className="panel padded">
+          <div className="section-heading">
+            <h2>สถานะทรัพย์สิน</h2>
+            <Link to="/assets" aria-label="ดูรายการทรัพย์สินทั้งหมด">
+              <ArrowUpRight size={16} />
+            </Link>
+          </div>
+          <div className="donut-layout">
+            <div className="donut-chart-box">
+              <ResponsiveContainer width="100%" height={195}>
+                <PieChart>
+                  <Pie
+                    isAnimationActive={false}
+                    data={data.status.map((s) => ({ ...s, label: t(s.name) }))}
+                    dataKey="value"
+                    nameKey="label"
+                    innerRadius={50}
+                    outerRadius={74}
+                    paddingAngle={3}
+                    stroke="var(--surface)"
+                    strokeWidth={2}
+                  >
+                    {data.status.map((s, i) => (
+                      <Cell
+                        key={s.name}
+                        fill={statusColorMap[s.name] ?? fallbackColors[i % fallbackColors.length]}
+                      />
+                    ))}
+                  </Pie>
+                  <Tooltip />
+                </PieChart>
+              </ResponsiveContainer>
+              <div className="donut-center" aria-hidden="true">
+                <strong>{totalAssets}</strong>
+                <span>ทั้งหมด</span>
+              </div>
+            </div>
+            <div className="donut-legends">
+              {data.status.map((s, i) => {
+                const share = totalAssets > 0 ? Math.round((s.value / totalAssets) * 100) : 0;
+                return (
+                  <Link
+                    className="legend legend-link"
+                    key={s.name}
+                    to={'/assets?status=' + encodeURIComponent(s.name)}
+                  >
+                    <i
+                      style={{
+                        background:
+                          statusColorMap[s.name] ?? fallbackColors[i % fallbackColors.length],
+                      }}
+                    />
+                    <span>{t(s.name)}</span>
+                    <small className="legend-pct">{share}%</small>
+                    <b>{s.value}</b>
+                  </Link>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+      </div>
+      <div className="chart-grid">
+        <section className="panel padded">
+          <div className="section-heading">
+            <h2>รายการแจ้งซ่อมล่าสุด</h2>
+            <Link to="/maintenance/requests">ดูทั้งหมด →</Link>
+          </div>
+          {data.requests.length ? (
+            data.requests.map((r) => (
+              <Link className="activity-row" key={r.id} to={'/maintenance/requests/' + r.id}>
+                <div>
+                  <small>{r.code}</small>
+                  <strong>{r.description}</strong>
+                </div>
+                <StatusBadge value={r.priority} />
+              </Link>
+            ))
+          ) : (
+            <p className="muted">ไม่มีรายการแจ้งซ่อม</p>
+          )}
+        </section>
+        <section className="panel padded">
+          <div className="section-heading">
+            <h2>งานบำรุงรักษาที่กำลังจะถึง</h2>
+            <Link to="/maintenance/calendar">ปฏิทิน →</Link>
+          </div>
+          {data.upcoming.length ? (
+            data.upcoming.map((p) => {
+              const overdue = Boolean(p.next_maintenance && String(p.next_maintenance) < today);
+              return (
+                <Link className="activity-row" key={p.id} to={'/maintenance/preventive/' + p.id}>
+                  <div>
+                    <strong>{p.name}</strong>
+                    <small>{t(String(p.recurrence ?? ''))}</small>
+                  </div>
+                  <span className={'badge ' + (overdue ? 'red' : 'slate')}>
+                    {overdue ? 'เกินกำหนด · ' : ''}
+                    {formatDate(p.next_maintenance)}
+                  </span>
+                </Link>
+              );
+            })
+          ) : (
+            <p className="muted">ไม่มีแผนบำรุงรักษาที่เปิดใช้งาน</p>
+          )}
+        </section>
+      </div>
+      <Analytics />
+    </>
+  );
+}

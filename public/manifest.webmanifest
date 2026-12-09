@@ -1,0 +1,24 @@
+{
+  "name": "CM Asset 360 · ระบบจัดการทรัพย์สินและซ่อมบำรุง",
+  "short_name": "CM Asset 360",
+  "description": "ระบบบริหารจัดการทรัพย์สิน ไอที มอนิเตอร์เครือข่าย และงานซ่อมบำรุงองค์กร",
+  "start_url": "/dashboard",
+  "display": "standalone",
+  "background_color": "#0e1d30",
+  "theme_color": "#132b46",
+  "lang": "th",
+  "icons": [
+    {
+      "src": "/company-logo.png",
+      "sizes": "434x200",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
