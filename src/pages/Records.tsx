@@ -4,6 +4,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Plus,
   Download,
+  Upload,
   Search,
   ArrowUp,
   ArrowDown,
@@ -36,6 +37,7 @@ import { depreciation, sla } from '../lib/validation';
 import { money } from '../lib/theme';
 import { useLabels } from '../services/labels';
 import { displayValue, fieldLabel, localizeExportRows, t } from '../lib/locale';
+import { isImportableModule } from '../lib/import-config';
 import { isDemo } from '../lib/supabase';
 import AccessEditor from './AccessEditor';
 
@@ -383,6 +385,12 @@ export default function Records({
 
   const headerActions = (
     <>
+      {!embedded && isImportableModule(module.key) && can(grants, module.key, 'create') && (
+        <Link className="button" to={`/asset-import?module=${module.key}`}>
+          <Upload size={16} />
+          นำเข้า Excel
+        </Link>
+      )}
       <button
         type="button"
         disabled={exporting || !can(grants, module.key, 'export')}

@@ -1,5 +1,6 @@
 import { can } from './permissions';
 import { byKey } from './modules';
+import { IMPORTABLE_MODULES } from './import-config';
 import type { Action, Grant } from '../types/domain';
 
 export type NavIconName =
@@ -43,6 +44,7 @@ export type NavItemDef = {
   path: string;
   icon: NavIconName;
   permModule?: string;
+  anyPermModules?: readonly string[];
   permAction?: Action;
   demoOnly?: boolean;
   keywords?: string;
@@ -179,12 +181,13 @@ export const navGroups: NavGroupDef[] = [
       },
       {
         id: 'asset-import',
-        label: 'นำเข้าทรัพย์สิน',
+        label: 'นำเข้าข้อมูล (Excel)',
         path: '/asset-import',
         icon: 'import',
-        permModule: 'assets',
+        anyPermModules: IMPORTABLE_MODULES,
         permAction: 'create',
-        keywords: 'import csv excel นำเข้า',
+        keywords:
+          'import csv excel template นำเข้า เทมเพลต ทรัพย์สิน ซอฟต์แวร์ ไลเซนส์ สิทธิ์ใช้งาน software license',
       },
     ],
   },
@@ -504,7 +507,12 @@ export function resolveNavGroup(
         permittedSubRoutes,
       });
     } else {
-      if (item.permModule && !can(grants, item.permModule, item.permAction ?? 'view')) continue;
+      if (item.anyPermModules?.length) {
+        const action = item.permAction ?? 'view';
+        if (!item.anyPermModules.some((m) => can(grants, m, action))) continue;
+      } else if (item.permModule && !can(grants, item.permModule, item.permAction ?? 'view')) {
+        continue;
+      }
       result.push({
         ...item,
         resolvedPath: item.path,

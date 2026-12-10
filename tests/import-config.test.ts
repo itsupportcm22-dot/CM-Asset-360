@@ -1,0 +1,157 @@
+import { describe, expect, it } from 'vitest';
+import { byKey } from '../src/lib/modules';
+import { schemaFor } from '../src/lib/validation';
+import { storedOption } from '../src/lib/locale';
+import { navGroups, resolveNavGroup } from '../src/lib/navigation';
+import {
+  IMPORTABLE_MODULES,
+  buildSmartMapping,
+  buildTemplateSheets,
+  isImportableModule,
+  normalizeBooleanInput,
+  normalizeDateInput,
+  normalizeNumberInput,
+  resolveRefId,
+  type ImportableModuleKey,
+} from '../src/lib/import-config';
+import type { Row } from '../src/types/domain';
+
+describe('Software & License bulk import config', () => {
+  it('includes all four software & license modules', () => {
+    expect(IMPORTABLE_MODULES).toContain('software');
+    expect(IMPORTABLE_MODULES).toContain('software_licenses');
+    expect(IMPORTABLE_MODULES).toContain('software_installations');
+    expect(IMPORTABLE_MODULES).toContain('license_allocations');
+    expect(isImportableModule('software_licenses')).toBe(true);
+    expect(isImportableModule('unknown_module')).toBe(false);
+  });
+
+  it('normalizes Gregorian, Thai DD/MM/YYYY, and Buddhist Era dates', () => {
+    expect(normalizeDateInput('2026-01-15')).toBe('2026-01-15');
+    expect(normalizeDateInput('2026/1/5')).toBe('2026-01-05');
+    expect(normalizeDateInput('31/12/2026')).toBe('2026-12-31');
+    expect(normalizeDateInput('31/12/2569')).toBe('2026-12-31');
+    expect(normalizeDateInput('2569-01-15')).toBe('2026-01-15');
+    expect(normalizeDateInput('1/15/26')).toBe('2026-01-15');
+    expect(normalizeDateInput('')).toBe('');
+  });
+
+  it('normalizes formatted numbers and Thai/English booleans', () => {
+    expect(normalizeNumberInput('225,000')).toBe('225000');
+    expect(normalizeNumberInput('฿ 1,250.50')).toBe('1250.50');
+    expect(normalizeNumberInput(50)).toBe('50');
+    expect(normalizeBooleanInput('ใช่')).toBe(true);
+    expect(normalizeBooleanInput('ไม่ใช่')).toBe(false);
+    expect(normalizeBooleanInput('true')).toBe(true);
+  });
+
+  it('matches license options case-insensitively in Thai and English', () => {
+    const swModel = byKey.software.fields.find((f) => f.key === 'license_model')?.options;
+    const licType = byKey.software_licenses.fields.find((f) => f.key === 'license_type')?.options;
+    expect(storedOption('เชิงพาณิชย์', swModel)).toBe('Commercial');
+    expect(storedOption('commercial', swModel)).toBe('Commercial');
+    expect(storedOption('saas', swModel)).toBe('SaaS');
+    expect(storedOption('บริการคลาวด์ (SaaS)', swModel)).toBe('SaaS');
+    expect(storedOption('สมัครสมาชิก', licType)).toBe('Subscription');
+    expect(storedOption('per user', licType)).toBe('Per User');
+    expect(storedOption('จำนวนมาก', licType)).toBe('Volume');
+  });
+
+  it('resolves references by ID, code, name, license_reference, email, hostname, or serial', () => {
+    const candidates: Row[] = [
+      {
+        id: '10000000-0000-4000-8000-000000000001',
+        code: 'AST-000001',
+        name: 'ThinkPad T14',
+        hostname: 'PC-IT-01',
+        serial_number: 'SN-9999',
+      },
+      {
+        id: '10000000-0000-4000-8000-000000000002',
+        name: 'Microsoft 365 Business',
+        license_reference: 'M365-ENT-2026',
+      },
+      {
+        id: '10000000-0000-4000-8000-000000000003',
+        code: 'EMP-001',
+        name: 'สมชาย ใจดี',
+        email: 'somchai@company.co.th',
+      },
+    ];
+    expect(resolveRefId('AST-000001', candidates)).toBe(candidates[0].id);
+    expect(resolveRefId('pc-it-01', candidates)).toBe(candidates[0].id);
+    expect(resolveRefId('SN-9999', candidates)).toBe(candidates[0].id);
+    expect(resolveRefId('M365-ENT-2026', candidates)).toBe(candidates[1].id);
+    expect(resolveRefId('somchai@company.co.th', candidates)).toBe(candidates[2].id);
+    expect(resolveRefId('EMP-001 · สมชาย ใจดี', candidates)).toBe(candidates[2].id);
+    expect(resolveRefId('not-found', candidates)).toBeNull();
+    expect(resolveRefId('', candidates)).toBe('');
+  });
+
+  it('auto-maps both Thai template headers and common English aliases', () => {
+    const licFields = byKey.software_licenses.fields.filter((f) => !f.readonly);
+    const englishMap = buildSmartMapping(
+      ['License Name', 'Software', 'Product Key', 'Type', 'Qty', 'Expiry', 'Cost', 'Vendor'],
+      licFields,
+    );
+    expect(englishMap.name).toBe('License Name');
+    expect(englishMap.software_id).toBe('Software');
+    expect(englishMap.license_reference).toBe('Product Key');
+    expect(englishMap.license_type).toBe('Type');
+    expect(englishMap.purchased_quantity).toBe('Qty');
+    expect(englishMap.expiration_date).toBe('Expiry');
+    expect(englishMap.cost).toBe('Cost');
+    expect(englishMap.vendor_id).toBe('Vendor');
+  });
+
+  it('builds valid 2-sheet Excel templates whose example rows pass schema validation', () => {
+    const targets: ImportableModuleKey[] = [
+      'software',
+      'software_licenses',
+      'software_installations',
+      'license_allocations',
+    ];
+    for (const key of targets) {
+      const mod = byKey[key];
+      const fields = mod.fields.filter((f) => !f.readonly);
+      const tpl = buildTemplateSheets(key, mod.title, fields);
+
+      expect(tpl.dataRows.length).toBeGreaterThanOrEqual(2);
+      expect(tpl.guideRows.length).toBeGreaterThanOrEqual(fields.length);
+      expect(tpl.guideSheetName).toBe('คำแนะนำและตัวเลือก');
+
+      const headers = Object.keys(tpl.dataRows[0]);
+      const mapping = buildSmartMapping(headers, fields);
+      const schema = schemaFor(mod);
+
+      for (const f of fields) {
+        expect(mapping[f.key], `${key}.${f.key} should auto-map from its template`).toBeTruthy();
+      }
+
+      for (const row of tpl.dataRows) {
+        const normalized: Record<string, unknown> = {};
+        for (const f of fields) {
+          const raw = row[mapping[f.key]] as string | number | boolean | null;
+          if (f.type === 'date') normalized[f.key] = normalizeDateInput(raw);
+          else if (f.type === 'number') normalized[f.key] = normalizeNumberInput(raw);
+          else if (f.type === 'boolean') normalized[f.key] = normalizeBooleanInput(raw);
+          else normalized[f.key] = storedOption(String(raw ?? ''), f.options);
+        }
+        const parsed = schema.safeParse(normalized);
+        expect(parsed.success, `${key} template row failed validation: ${JSON.stringify(parsed)}`).toBe(
+          true,
+        );
+      }
+    }
+  });
+
+  it('shows import nav entry for roles with software/license create permission even without assets:create', () => {
+    const assetsGroup = navGroups.find((g) => g.id === 'assets')!;
+    const resolved = resolveNavGroup(
+      assetsGroup,
+      [{ module: 'software_licenses', action: 'create' }],
+      false,
+    );
+    expect(resolved.some((i) => i.id === 'asset-import')).toBe(true);
+  });
+});

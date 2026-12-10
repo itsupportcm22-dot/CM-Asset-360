@@ -532,5 +532,9 @@ export function localizeExportRows(
 
 export function storedOption(value: Value, options?: string[]): Value {
   if (typeof value !== 'string' || !options) return value;
-  return options.find((o) => o === value || t(o) === value.trim()) ?? value;
+  const trimmed = value.trim();
+  const lower = trimmed.toLowerCase();
+  return (
+    options.find((o) => o.toLowerCase() === lower || t(o).toLowerCase() === lower) ?? trimmed
+  );
 }

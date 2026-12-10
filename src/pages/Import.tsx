@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { Upload, Download } from 'lucide-react';
+import { Upload, Download, Sparkles, FileSpreadsheet } from 'lucide-react';
 import { toast } from 'sonner';
 import { PageHeader, EmptyState, StatusBadge } from '../components/ui';
 import { byKey } from '../lib/modules';
@@ -10,102 +11,126 @@ import { friendlyError, can } from '../lib/permissions';
 import { useAuth } from '../app/auth';
 import type { Row, Value } from '../types/domain';
 import { fieldLabel, localizeExportRows, storedOption } from '../lib/locale';
+import {
+  IMPORTABLE_MODULES,
+  MODULE_IMPORT_HINTS,
+  buildSmartMapping,
+  buildTemplateSheets,
+  isImportableModule,
+  normalizeBooleanInput,
+  normalizeDateInput,
+  normalizeNumberInput,
+  resolveRefId,
+  type ImportableModuleKey,
+} from '../lib/import-config';
 
 type ImportRow = {
   index: number;
-  values: Record<string, Value>;
+  label: string;
+  values: Record<string, Value | undefined>;
   errors: string[];
+  note?: string;
+  pendingSoftwareName?: string;
   state: 'pending' | 'valid' | 'invalid' | 'imported' | 'failed';
   message?: string;
 };
 
-const importableModules = [
-  'assets',
-  'spare_parts',
-  'employees',
-  'vendors',
-  'locations',
-  'pm_plans',
-] as const;
+type PreviewFilter = 'all' | 'valid' | 'invalid';
 
-const templateExamples: Record<string, Record<string, Value>> = {
-  assets: {
-    code: 'AST-EXAMPLE-001',
-    name: 'โน้ตบุ๊กตัวอย่าง',
-    status: 'received',
-    serial_number: 'SN-001',
-    purchase_date: '2026-01-01',
-    purchase_price: 35000,
-    category_id: 'คอมพิวเตอร์',
-    department_id: 'เทคโนโลยีสารสนเทศ',
-  },
-  spare_parts: {
-    code: 'SP-EXAMPLE-001',
-    name: 'สายพานสำรองตัวอย่าง',
-    minimum_quantity: 5,
-    reorder_quantity: 10,
-    average_cost: 450,
-  },
-  employees: {
-    code: 'EMP-100',
-    name: 'สมชาย ตัวอย่าง',
-    email: 'somchai@example.com',
-    department_id: 'ผลิต',
-  },
-  vendors: {
-    code: 'VEN-100',
-    name: 'บริษัท ตัวอย่าง ซัพพลาย จำกัด',
-    contact_person: 'คุณมานะ',
-    phone: '02-555-0199',
-    email: 'sales@example.com',
-  },
-  locations: {
-    code: 'LOC-100',
-    name: 'ห้องเย็น 2',
-    floor: '1',
-    kind: 'Room',
-  },
-  pm_plans: {
-    name: 'ตรวจเช็กระบบปรับอากาศห้องเซิร์ฟเวอร์',
-    asset_id: 'AST-000001',
-    maintenance_type: 'Preventive',
-    checklist: 'ตรวจความสะอาดฟิลเตอร์\nเช็กอุณหภูมิและความชื้น',
-    recurrence: 'monthly',
-    next_maintenance: '2026-12-15',
-    active: true,
-  },
-};
-
-function resolveRefId(raw: Value, candidates: Row[]): string | null {
-  const text = String(raw ?? '').trim();
-  if (!text) return '';
-  const lower = text.toLowerCase();
-  // Match exact UUID/ID, exact code, exact name, or "CODE · NAME" format from our Excel exports.
-  const exact = candidates.find(
-    (c) =>
-      c.id.toLowerCase() === lower ||
-      (c.code && String(c.code).trim().toLowerCase() === lower) ||
-      (c.name && String(c.name).trim().toLowerCase() === lower) ||
-      (c.code && c.name && `${c.code} · ${c.name}`.toLowerCase() === lower),
-  );
-  return exact ? exact.id : null;
+function buildRowLabel(
+  moduleKey: ImportableModuleKey,
+  rawByField: Record<string, string>,
+  fallback: Value,
+): string {
+  if (rawByField.name) return rawByField.name;
+  if (moduleKey === 'software_installations') {
+    const parts = [rawByField.software_id, rawByField.asset_id].filter(Boolean);
+    if (parts.length) return parts.join(' → ');
+  }
+  if (moduleKey === 'license_allocations') {
+    const target = rawByField.employee_id || rawByField.asset_id;
+    const parts = [rawByField.license_id, target].filter(Boolean);
+    if (parts.length) return parts.join(' → ');
+  }
+  if (rawByField.code) return rawByField.code;
+  return String(fallback ?? '—') || '—';
 }
 
 export default function Import() {
   const { grants } = useAuth();
   const qc = useQueryClient();
-  const allowedModules = importableModules.filter((k) => can(grants, k, 'create'));
-  const [moduleKey, setModuleKey] = useState<(typeof importableModules)[number]>(
-    () => allowedModules[0] ?? 'assets',
+  const [searchParams, setSearchParams] = useSearchParams();
+  const allowedModules = useMemo(
+    () => IMPORTABLE_MODULES.filter((k) => can(grants, k, 'create')),
+    [grants],
   );
+
+  const requestedParam = searchParams.get('module');
+  const initialModule: ImportableModuleKey =
+    requestedParam &&
+    isImportableModule(requestedParam) &&
+    allowedModules.includes(requestedParam)
+      ? requestedParam
+      : (allowedModules[0] ?? 'assets');
+
+  const [moduleKey, setModuleKey] = useState<ImportableModuleKey>(initialModule);
+  const [autoCreateSoftware, setAutoCreateSoftware] = useState(true);
   const [rows, setRows] = useState<Record<string, Value>[]>([]);
   const [mapping, setMapping] = useState<Record<string, string>>({});
   const [validated, setValidated] = useState<ImportRow[]>([]);
+  const [previewFilter, setPreviewFilter] = useState<PreviewFilter>('all');
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState({ done: 0, total: 0 });
   const [result, setResult] = useState('');
   const [previewPage, setPreviewPage] = useState(0);
   const [dragging, setDragging] = useState(false);
+
+  // Sync if user navigates via query param (e.g. from Software or Licenses page shortcut).
+  useEffect(() => {
+    if (
+      requestedParam &&
+      isImportableModule(requestedParam) &&
+      allowedModules.includes(requestedParam) &&
+      requestedParam !== moduleKey
+    ) {
+      setModuleKey(requestedParam);
+      setRows([]);
+      setValidated([]);
+      setResult('');
+      setProgress({ done: 0, total: 0 });
+      setPreviewPage(0);
+      setPreviewFilter('all');
+    }
+  }, [requestedParam, allowedModules, moduleKey]);
+
+  const newSoftwareCount = useMemo(() => {
+    const names = new Set<string>();
+    for (const r of validated) {
+      if (r.state === 'valid' && r.pendingSoftwareName) {
+        names.add(r.pendingSoftwareName.trim().toLowerCase());
+      }
+    }
+    return names.size;
+  }, [validated]);
+
+  const previewRows: ImportRow[] = useMemo(() => {
+    const base: ImportRow[] = validated.length
+      ? validated
+      : rows.map((values, i) => ({
+          index: i + 2,
+          label: String(values[mapping.name] ?? Object.values(values)[0] ?? '—'),
+          values,
+          errors: ['ยังไม่ตรวจสอบ'],
+          state: 'pending' as const,
+        }));
+    if (previewFilter === 'valid') {
+      return base.filter((r) => r.state === 'valid' || r.state === 'imported');
+    }
+    if (previewFilter === 'invalid') {
+      return base.filter((r) => r.state === 'invalid' || r.state === 'failed');
+    }
+    return base;
+  }, [validated, rows, mapping.name, previewFilter]);
 
   if (!allowedModules.length) {
     return <EmptyState text="คุณไม่มีสิทธิ์นำเข้าข้อมูลเข้าสู่ระบบ" />;
@@ -114,6 +139,43 @@ export default function Import() {
   const activeModule = byKey[moduleKey];
   const fields = activeModule.fields.filter((f) => !f.readonly);
   const headers = Object.keys(rows[0] ?? {});
+  const supportsAutoSoftware =
+    (moduleKey === 'software_licenses' || moduleKey === 'software_installations') &&
+    can(grants, 'software', 'create');
+
+  function selectModule(nextKey: ImportableModuleKey) {
+    setModuleKey(nextKey);
+    setRows([]);
+    setValidated([]);
+    setResult('');
+    setProgress({ done: 0, total: 0 });
+    setPreviewPage(0);
+    setPreviewFilter('all');
+    setSearchParams(nextKey === 'assets' ? {} : { module: nextKey }, { replace: true });
+  }
+
+  async function downloadTemplate(targetKey: ImportableModuleKey) {
+    try {
+      const targetMod = byKey[targetKey];
+      const targetFields = targetMod.fields.filter((f) => !f.readonly);
+      const XLSX = await import('xlsx');
+      const tpl = buildTemplateSheets(targetKey, targetMod.title, targetFields);
+      const wb = XLSX.utils.book_new();
+
+      const dataSheet = XLSX.utils.json_to_sheet(tpl.dataRows);
+      dataSheet['!cols'] = tpl.dataColWidths;
+      XLSX.utils.book_append_sheet(wb, dataSheet, tpl.dataSheetName);
+
+      const guideSheet = XLSX.utils.json_to_sheet(tpl.guideRows);
+      guideSheet['!cols'] = tpl.guideColWidths;
+      XLSX.utils.book_append_sheet(wb, guideSheet, tpl.guideSheetName);
+
+      XLSX.writeFile(wb, `${targetKey}-import-template.xlsx`);
+      toast.success(`ดาวน์โหลดเทมเพลต ${targetMod.title} แล้ว (มีชีตคำแนะนำแนบให้ด้วย)`);
+    } catch (e) {
+      toast.error(friendlyError(e));
+    }
+  }
 
   async function upload(file: File) {
     if (file.size > 10 * 1024 * 1024) {
@@ -127,10 +189,11 @@ export default function Import() {
       const workbook = XLSX.read(csv ? await file.text() : await file.arrayBuffer(), {
         type: csv ? 'string' : 'array',
         cellDates: false,
+        dateNF: 'yyyy-mm-dd',
       });
       const values = XLSX.utils.sheet_to_json<Record<string, Value>>(
         workbook.Sheets[workbook.SheetNames[0]],
-        { defval: '', raw: false },
+        { defval: '', raw: false, dateNF: 'yyyy-mm-dd' },
       );
       if (!values.length) {
         toast.warning('ไฟล์นี้ไม่มีแถวข้อมูลสำหรับนำเข้า');
@@ -139,23 +202,14 @@ export default function Import() {
         return;
       }
       if (values.length > 5000) throw new Error('นำเข้าได้สูงสุด 5,000 แถวต่อไฟล์');
+      const fileHeaders = Object.keys(values[0] ?? {});
       setRows(values);
-      setMapping(
-        Object.fromEntries(
-          fields.map((f) => [
-            f.key,
-            Object.keys(values[0] ?? {}).find(
-              (k) =>
-                k.trim().toLowerCase() === f.key ||
-                k.trim().toLowerCase() === f.label.toLowerCase(),
-            ) ?? '',
-          ]),
-        ),
-      );
+      setMapping(buildSmartMapping(fileHeaders, fields));
       setValidated([]);
       setResult('');
       setProgress({ done: 0, total: 0 });
       setPreviewPage(0);
+      setPreviewFilter('all');
     } catch (e) {
       toast.error(friendlyError(e));
     } finally {
@@ -166,8 +220,9 @@ export default function Import() {
   async function validate() {
     setBusy(true);
     setPreviewPage(0);
+    setPreviewFilter('all');
     try {
-      // Pre-load all master lookup tables so Excel can contain human-readable Thai/English names OR codes OR UUIDs!
+      // Pre-load all master lookup tables so Excel can contain names, codes, hostnames, emails, or UUIDs.
       const refFields = fields.filter((f) => f.ref);
       const uniqueRefs = [...new Set(refFields.map((f) => f.ref!))];
       const lookupByRef: Record<string, Row[]> = {};
@@ -181,28 +236,47 @@ export default function Import() {
         }),
       );
 
-      const seen = new Set<string>();
+      const seenCodes = new Set<string>();
       const schema = schemaFor(activeModule);
       setValidated(
         rows.map((row, index) => {
           const refErrors: string[] = [];
           const values: Record<string, Value> = {};
+          const rawByField: Record<string, string> = {};
+          let pendingSoftwareName: string | undefined;
+          let note: string | undefined;
+
           for (const f of fields) {
             const rawVal = mapping[f.key]
               ? (row[mapping[f.key]] ?? '')
               : f.key === 'status' && moduleKey === 'assets'
                 ? 'received'
                 : '';
+            const rawStr = String(rawVal ?? '').trim();
+            rawByField[f.key] = rawStr;
+
             if (f.ref) {
               const resolved = resolveRefId(rawVal, lookupByRef[f.ref] ?? []);
               if (resolved === null) {
-                refErrors.push(`ไม่พบ${f.label} "${String(rawVal)}" ในระบบ`);
-                values[f.key] = '';
+                if (f.ref === 'software' && supportsAutoSoftware && autoCreateSoftware && rawStr) {
+                  pendingSoftwareName = rawStr;
+                  values[f.key] = `__auto__:${rawStr}`;
+                  note = `จะสร้างซอฟต์แวร์ใหม่ "${rawStr}" อัตโนมัติ`;
+                } else {
+                  refErrors.push(`ไม่พบ${f.label} "${rawStr}" ในระบบ`);
+                  values[f.key] = '';
+                }
               } else {
                 values[f.key] = resolved;
               }
+            } else if (f.type === 'date') {
+              values[f.key] = normalizeDateInput(rawVal);
+            } else if (f.type === 'number') {
+              values[f.key] = normalizeNumberInput(rawVal);
+            } else if (f.type === 'boolean') {
+              values[f.key] = normalizeBooleanInput(rawVal);
             } else {
-              values[f.key] = storedOption(rawVal, f.options);
+              values[f.key] = storedOption(rawStr, f.options);
             }
           }
 
@@ -213,13 +287,16 @@ export default function Import() {
                 (i) => fieldLabel(String(i.path[0]), fields) + ': ' + i.message,
               );
           const errors = [...refErrors, ...schemaErrors];
-          if (values.code && seen.has(String(values.code))) errors.push('รหัสซ้ำในไฟล์นี้');
-          if (values.code) seen.add(String(values.code));
+          if (values.code && seenCodes.has(String(values.code))) errors.push('รหัสซ้ำในไฟล์นี้');
+          if (values.code) seenCodes.add(String(values.code));
 
           return {
             index: index + 2,
+            label: buildRowLabel(moduleKey, rawByField, Object.values(row)[0] ?? ''),
             values: parsed.success ? (parsed.data as Record<string, Value>) : values,
             errors,
+            note,
+            pendingSoftwareName,
             state: errors.length ? 'invalid' : 'valid',
           };
         }),
@@ -235,17 +312,35 @@ export default function Import() {
     setBusy(true);
     let success = 0;
     let failed = 0;
+    let createdSoftwareCount = 0;
     const validTargets = validated.filter((r) => r.state === 'valid');
     setProgress({ done: 0, total: validTargets.length });
 
+    // Cache newly created software rows by lowercase name so duplicate names share one software ID.
+    const createdSoftwareIds = new Map<string, string>();
     const next = validated.map((r) => ({ ...r }));
     let processed = 0;
+
     for (const row of next.filter((r) => r.state === 'valid')) {
       try {
-        await save(moduleKey, row.values);
+        const payload: Record<string, Value | undefined> = { ...row.values };
+        if (row.pendingSoftwareName) {
+          const swKey = row.pendingSoftwareName.trim().toLowerCase();
+          let swId = createdSoftwareIds.get(swKey);
+          if (!swId) {
+            const createdSw = await save('software', { name: row.pendingSoftwareName.trim() });
+            swId = createdSw.id;
+            createdSoftwareIds.set(swKey, swId);
+            createdSoftwareCount++;
+          }
+          payload.software_id = swId;
+        }
+        await save(moduleKey, payload);
         success++;
         row.state = 'imported';
-        row.message = 'นำเข้าสำเร็จ';
+        row.message = row.pendingSoftwareName
+          ? `นำเข้าสำเร็จ (เชื่อมซอฟต์แวร์ "${row.pendingSoftwareName}")`
+          : 'นำเข้าสำเร็จ';
       } catch (e) {
         failed++;
         row.state = 'failed';
@@ -257,55 +352,40 @@ export default function Import() {
       }
     }
     setValidated(next);
+    const swNote = createdSoftwareCount ? ` · สร้างซอฟต์แวร์ใหม่อัตโนมัติ ${createdSoftwareCount} รายการ` : '';
     setResult(
-      `นำเข้าสำเร็จ ${success} แถว · ไม่สำเร็จ ${failed} แถว · ข้าม ${next.length - success - failed} แถว ตรวจสอบผลแต่ละแถวด้านล่าง`,
+      `นำเข้าสำเร็จ ${success} แถว · ไม่สำเร็จ ${failed} แถว · ข้าม ${next.length - success - failed} แถว${swNote} — ตรวจสอบผลแต่ละแถวด้านล่าง`,
     );
     void qc.invalidateQueries();
     setBusy(false);
   }
 
   const validCount = validated.filter((r) => r.state === 'valid').length;
+  const invalidCount = validated.filter((r) => r.state === 'invalid' || r.state === 'failed').length;
+  const importedCount = validated.filter((r) => r.state === 'imported').length;
+
+  const totalPages = Math.max(1, Math.ceil(previewRows.length / 50));
 
   return (
     <>
       <PageHeader
         title="นำเข้าข้อมูลจาก Excel / CSV"
-        description="อัปโหลด → จับคู่คอลัมน์ → ระบบจับคู่ชื่อหมวดหมู่/แผนก/สถานที่ให้อัตโนมัติ → นำเข้า"
-        breadcrumbs={[{ label: 'จัดการทรัพย์สิน' }, { label: 'นำเข้าข้อมูล' }]}
+        description="ดาวน์โหลดเทมเพลตพร้อมคำแนะนำ → กรอกข้อมูลทีละจำนวนมาก → ตรวจสอบและนำเข้าอัตโนมัติ"
+        breadcrumbs={[{ label: 'จัดการข้อมูล' }, { label: 'นำเข้าข้อมูล (Excel)' }]}
       >
-        <button
-          type="button"
-          onClick={async () => {
-            const XLSX = await import('xlsx');
-            const wb = XLSX.utils.book_new();
-            XLSX.utils.book_append_sheet(
-              wb,
-              XLSX.utils.json_to_sheet(
-                localizeExportRows([templateExamples[moduleKey] ?? {}], fields, moduleKey),
-              ),
-              activeModule.title,
-            );
-            XLSX.writeFile(wb, `${moduleKey}-import-template.xlsx`);
-          }}
-        >
+        <button type="button" onClick={() => void downloadTemplate(moduleKey)} disabled={busy}>
           <Download size={16} />
-          ดาวน์โหลดไฟล์ตัวอย่าง ({activeModule.title})
+          ดาวน์โหลดเทมเพลต ({activeModule.title})
         </button>
       </PageHeader>
       <section className="panel padded">
         <div className="filters import-module-bar">
-          <label style={{ maxWidth: 320 }}>
+          <label style={{ maxWidth: 340 }}>
             <span>เลือกประเภทข้อมูลที่จะนำเข้า</span>
             <select
               value={moduleKey}
               disabled={busy}
-              onChange={(e) => {
-                setModuleKey(e.target.value as (typeof importableModules)[number]);
-                setRows([]);
-                setValidated([]);
-                setResult('');
-                setProgress({ done: 0, total: 0 });
-              }}
+              onChange={(e) => selectModule(e.target.value as ImportableModuleKey)}
             >
               {allowedModules.map((k) => (
                 <option key={k} value={k}>
@@ -314,7 +394,84 @@ export default function Import() {
               ))}
             </select>
           </label>
+          {(allowedModules.includes('software') || allowedModules.includes('software_licenses')) && (
+            <div className="actions" style={{ alignSelf: 'flex-end', flexWrap: 'wrap' }}>
+              {allowedModules.includes('software') && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className={moduleKey === 'software' ? 'primary' : undefined}
+                  onClick={() => selectModule('software')}
+                >
+                  <FileSpreadsheet size={15} />
+                  ซอฟต์แวร์
+                </button>
+              )}
+              {allowedModules.includes('software_licenses') && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className={moduleKey === 'software_licenses' ? 'primary' : undefined}
+                  onClick={() => selectModule('software_licenses')}
+                >
+                  <FileSpreadsheet size={15} />
+                  ไลเซนส์ (สิทธิ์ใช้งาน)
+                </button>
+              )}
+              {allowedModules.includes('software_installations') && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className={moduleKey === 'software_installations' ? 'primary' : undefined}
+                  onClick={() => selectModule('software_installations')}
+                >
+                  การติดตั้งซอฟต์แวร์
+                </button>
+              )}
+              {allowedModules.includes('license_allocations') && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className={moduleKey === 'license_allocations' ? 'primary' : undefined}
+                  onClick={() => selectModule('license_allocations')}
+                >
+                  การจัดสรรสิทธิ์
+                </button>
+              )}
+            </div>
+          )}
         </div>
+
+        {MODULE_IMPORT_HINTS[moduleKey] && (
+          <p className="muted" style={{ marginTop: 8, marginBottom: 12 }}>
+            {MODULE_IMPORT_HINTS[moduleKey]}
+          </p>
+        )}
+
+        {supportsAutoSoftware && (
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 8,
+              marginBottom: 14,
+              cursor: 'pointer',
+              fontSize: '0.9rem',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={autoCreateSoftware}
+              disabled={busy}
+              onChange={(e) => {
+                setAutoCreateSoftware(e.target.checked);
+                setValidated([]);
+              }}
+            />
+            <Sparkles size={15} />
+            <span>สร้างรายการซอฟต์แวร์ให้อัตโนมัติหากชื่อซอฟต์แวร์ในไฟล์ยังไม่มีในระบบ</span>
+          </label>
+        )}
 
         <label
           className={'dropzone' + (dragging ? ' dragging' : '')}
@@ -330,9 +487,9 @@ export default function Import() {
           }}
         >
           <Upload size={20} />
-          <span>1. อัปโหลดไฟล์ Excel (.xlsx, .xls) หรือ CSV</span>
+          <span>1. อัปโหลดไฟล์ Excel (.xlsx, .xls) หรือ CSV สำหรับ &ldquo;{activeModule.title}&rdquo;</span>
           <small className="muted">
-            รองรับหัวคอลัมน์ภาษาไทย/อังกฤษ และใส่ชื่อหรือรหัสของแผนก หมวดหมู่ สถานที่ ผู้ขายได้โดยตรง (ไม่ต้องใช้ UUID)
+            รองรับหัวคอลัมน์ภาษาไทย/อังกฤษ และใส่ชื่อหรือรหัสของซอฟต์แวร์ ไลเซนส์ ทรัพย์สิน พนักงาน แผนก ผู้ขายได้โดยตรง (ไม่ต้องใช้ UUID)
           </small>
           <input
             disabled={busy}
@@ -347,7 +504,7 @@ export default function Import() {
           />
         </label>
         <p className="muted">
-          วันที่ใช้รูปแบบ YYYY-MM-DD · นำเข้าแผ่นงานแรก สูงสุด 5,000 แถว / 10 MB
+          รองรับวันที่รูปแบบ YYYY-MM-DD หรือ DD/MM/YYYY (ทั้ง ค.ศ. และ พ.ศ.) · ตัวเลขมีเครื่องหมายจุลภาคได้ · นำเข้าแผ่นงานแรก สูงสุด 5,000 แถว / 10 MB
         </p>
 
         {rows.length > 0 && (
@@ -387,14 +544,15 @@ export default function Import() {
                         localizeExportRows(
                           validated.map((row) => ({
                             row: row.index,
-                            code: row.values.code ?? '',
-                            name: row.values.name ?? '',
+                            code: row.values.code ?? row.values.license_reference ?? '',
+                            name: row.label,
                             result:
-                              row.message ?? (row.errors.join('; ') || 'ข้อมูลถูกต้อง'),
+                              row.message ??
+                              (row.errors.join('; ') || row.note || 'ข้อมูลถูกต้อง'),
                           })),
                           [
                             { key: 'row', label: 'แถว' },
-                            { key: 'code', label: 'รหัส' },
+                            { key: 'code', label: 'รหัส / อ้างอิง' },
                             { key: 'name', label: 'ชื่อรายการ' },
                             { key: 'result', label: 'ผลตรวจสอบ' },
                           ],
@@ -427,14 +585,60 @@ export default function Import() {
               </button>
             </div>
             {progress.total > 0 && (
-              <div className="progress-track" role="progressbar" aria-valuenow={progress.done} aria-valuemax={progress.total}>
+              <div
+                className="progress-track"
+                role="progressbar"
+                aria-valuenow={progress.done}
+                aria-valuemax={progress.total}
+              >
                 <div
                   className="progress-fill"
                   style={{ width: `${Math.round((progress.done / progress.total) * 100)}%` }}
                 />
               </div>
             )}
-            <p role="status">{result}</p>
+            {result && <p role="status">{result}</p>}
+
+            {validated.length > 0 && (
+              <div className="actions" style={{ marginTop: 12, marginBottom: 10, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={previewFilter === 'all' ? 'primary' : undefined}
+                  onClick={() => {
+                    setPreviewFilter('all');
+                    setPreviewPage(0);
+                  }}
+                >
+                  ทั้งหมด ({validated.length})
+                </button>
+                <button
+                  type="button"
+                  className={previewFilter === 'valid' ? 'primary' : undefined}
+                  onClick={() => {
+                    setPreviewFilter('valid');
+                    setPreviewPage(0);
+                  }}
+                >
+                  พร้อมนำเข้า / สำเร็จ ({validCount + importedCount})
+                </button>
+                <button
+                  type="button"
+                  className={previewFilter === 'invalid' ? 'primary' : undefined}
+                  onClick={() => {
+                    setPreviewFilter('invalid');
+                    setPreviewPage(0);
+                  }}
+                >
+                  ต้องแก้ไข / ไม่สำเร็จ ({invalidCount})
+                </button>
+                {newSoftwareCount > 0 && (
+                  <span className="muted" style={{ alignSelf: 'center', fontSize: '0.85rem' }}>
+                    จะสร้างซอฟต์แวร์ใหม่อัตโนมัติ {newSoftwareCount} รายการ
+                  </span>
+                )}
+              </div>
+            )}
+
             <div className="table-scroll">
               <table>
                 <thead>
@@ -446,21 +650,12 @@ export default function Import() {
                   </tr>
                 </thead>
                 <tbody>
-                  {(validated.length
-                    ? validated
-                    : rows.map((values, i) => ({
-                        index: i + 2,
-                        values,
-                        errors: ['ยังไม่ตรวจสอบ'],
-                        state: 'pending' as const,
-                        message: undefined,
-                      }))
-                  )
+                  {previewRows
                     .slice(previewPage * 50, (previewPage + 1) * 50)
                     .map((r) => (
                       <tr key={r.index}>
                         <td>{r.index}</td>
-                        <td>{String(r.values.name ?? Object.values(r.values)[0] ?? '—')}</td>
+                        <td>{r.label}</td>
                         <td>
                           <StatusBadge
                             value={
@@ -474,7 +669,7 @@ export default function Import() {
                             }
                           />
                         </td>
-                        <td>{r.message ?? (r.errors.join('; ') || 'ข้อมูลถูกต้อง')}</td>
+                        <td>{r.message ?? (r.errors.join('; ') || r.note || 'ข้อมูลถูกต้อง')}</td>
                       </tr>
                     ))}
                 </tbody>
@@ -482,7 +677,7 @@ export default function Import() {
             </div>
             <div className="pagination">
               <span>
-                หน้า {previewPage + 1} จาก {Math.ceil(rows.length / 50)}
+                หน้า {previewPage + 1} จาก {totalPages}
               </span>
               <div className="actions">
                 <button
@@ -494,7 +689,7 @@ export default function Import() {
                 </button>
                 <button
                   type="button"
-                  disabled={(previewPage + 1) * 50 >= rows.length}
+                  disabled={(previewPage + 1) * 50 >= previewRows.length}
                   onClick={() => setPreviewPage(previewPage + 1)}
                 >
                   แถวถัดไป
