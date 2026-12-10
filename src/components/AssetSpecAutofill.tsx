@@ -58,7 +58,8 @@ export function AssetSpecAutofill({
     staleTime: 300000,
     queryFn: async () => {
       const res = await fetch('/api/lan/interfaces');
-      if (!res.ok) throw new Error('unavailable');
+      const ct = res.headers.get('content-type') ?? '';
+      if (!res.ok || !ct.includes('application/json')) throw new Error('unavailable');
       return (await res.json()) as { hostname?: string };
     },
   });

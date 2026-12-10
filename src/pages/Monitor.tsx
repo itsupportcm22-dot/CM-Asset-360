@@ -276,7 +276,8 @@ export default function Monitor() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ips: activeIps }),
         });
-        if (res.ok) {
+        const ct = res.headers.get('content-type') ?? '';
+        if (res.ok && ct.includes('application/json')) {
           const data = (await res.json()) as { checkedAt: string; results: ProbeResult[] };
           return { ...data, mode: 'live' };
         }

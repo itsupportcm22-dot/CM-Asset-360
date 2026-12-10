@@ -142,7 +142,8 @@ export default function LanDiscovery() {
     staleTime: 300000,
     queryFn: async () => {
       const res = await fetch('/api/lan/interfaces');
-      if (!res.ok) throw new Error('Scanner API unavailable');
+      const ct = res.headers.get('content-type') ?? '';
+      if (!res.ok || !ct.includes('application/json')) throw new Error('Scanner API unavailable');
       const data = (await res.json()) as { subnets: LocalSubnet[]; hostname: string };
       if (data.subnets[0]?.cidr) setCidr((cur) => cur || data.subnets[0].cidr);
       return data;
