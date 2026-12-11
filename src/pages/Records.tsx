@@ -15,6 +15,7 @@ import {
   SlidersHorizontal,
   QrCode,
   RotateCcw,
+  KeyRound,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -33,6 +34,7 @@ import {
 } from '../components/ui';
 import { RecordForm } from '../components/RecordForm';
 import { QuickViewDrawer } from '../components/QuickViewDrawer';
+import { CreateUserModal, ResetPasswordModal } from '../components/AdminUserModals';
 import { depreciation, sla } from '../lib/validation';
 import { money } from '../lib/theme';
 import { useLabels } from '../services/labels';
@@ -166,9 +168,12 @@ export default function Records({
     return next;
   };
 
+  const canManageUsersLive =
+    !isDemo && module.key === 'profiles' && can(grants, 'roles', 'manage');
   const canCreate =
     (!module.noCreate || (isDemo && module.key === 'profiles')) &&
     can(grants, module.key, 'create');
+  const canCreateLiveUser = canManageUsersLive && can(grants, 'profiles', 'create');
 
   const [search, setSearch] = useState(() => (embedded ? '' : (searchParams.get('q') ?? '')));
   const [debouncedSearch, setDebouncedSearch] = useState(search);
@@ -205,6 +210,8 @@ export default function Records({
   const [exporting, setExporting] = useState(false);
   const [selectedRoles, setSelectedRoles] = useState<string[]>([]);
   const [roleEditing, setRoleEditing] = useState<Row | null>(null);
+  const [createUserOpen, setCreateUserOpen] = useState(() => initialNew && canCreateLiveUser);
+  const [passwordEditing, setPasswordEditing] = useState<Row | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
   useEffect(() => {
@@ -409,6 +416,12 @@ export default function Records({
         <Download size={16} />
         {exporting ? 'กำลังส่งออก…' : 'ส่งออก'}
       </button>
+      {canCreateLiveUser && (
+        <button type="button" className="primary" onClick={() => setCreateUserOpen(true)}>
+          <Plus size={17} />
+          {'เพิ่ม' + module.singular}
+        </button>
+      )}
       {(!module.noCreate || (isDemo && module.key === 'profiles')) &&
         can(grants, module.key, 'create') && (
           <button
@@ -452,7 +465,9 @@ export default function Records({
         <p className="notice">
           {isDemo
             ? 'เพิ่มข้อมูลผู้ใช้งานสำหรับทดลองบนเครื่องได้ เปิดข้อมูลผู้ใช้เพื่อกำหนดบทบาท ข้อมูลนี้ยังไม่ใช่บัญชีเข้าสู่ระบบจริง โหมดทดลองยังใช้งานด้วยสิทธิ์ผู้ดูแลระบบ'
-            : 'เชิญผู้ใช้ผ่าน Supabase Authentication ระบบจะสร้างโปรไฟล์ให้อัตโนมัติ เปิดข้อมูลผู้ใช้เพื่อกำหนดบทบาท'}
+            : canCreateLiveUser
+              ? 'สามารถเพิ่มผู้ใช้งานใหม่ กำหนดบทบาท และตั้งรหัสผ่านใหม่ได้โดยตรงจากหน้านี้ บัญชีที่สร้างจะพร้อมเข้าสู่ระบบทันที'
+              : 'รายชื่อผู้ใช้งานและบทบาทสิทธิ์ในระบบ การเพิ่มบัญชี ตั้งรหัสผ่าน หรือเปลี่ยนบทบาทสงวนไว้สำหรับผู้ดูแลระบบสูงสุด'}
         </p>
       )}
       <section className="panel">
@@ -811,6 +826,17 @@ export default function Records({
                               แก้ไขบทบาท
                             </button>
                           )}
+                          {isUsers && !isDemo && manageRoles && can(grants, 'profiles', 'update') && (
+                            <button
+                              type="button"
+                              aria-label="ตั้งรหัสผ่านใหม่"
+                              title="ตั้งรหัสผ่านใหม่"
+                              onClick={() => setPasswordEditing(row)}
+                            >
+                              <KeyRound size={14} />
+                              รหัสผ่าน
+                            </button>
+                          )}
                           {!module.noDelete &&
                             !module.immutable &&
                             can(grants, module.key, 'delete') && (
@@ -919,6 +945,24 @@ export default function Records({
             </button>
           </div>
         </Modal>
+      )}
+      {createUserOpen && canCreateLiveUser && (
+        <CreateUserModal
+          roles={rolesQuery.data?.roles ?? []}
+          rolesLoading={rolesQuery.isPending}
+          rolesError={rolesQuery.isError}
+          onRetryRoles={() => void rolesQuery.refetch()}
+          onCreated={() => {
+            void qc.invalidateQueries();
+          }}
+          onClose={() => {
+            setCreateUserOpen(false);
+            if (initialNew) navigate(module.path);
+          }}
+        />
+      )}
+      {passwordEditing && !isDemo && manageRoles && (
+        <ResetPasswordModal user={passwordEditing} onClose={() => setPasswordEditing(null)} />
       )}
       {pending && (
         <ConfirmDialog
