@@ -204,7 +204,7 @@ export const modules: Module[] = [
     ],
     {
       prefix: 'AST',
-      columns: ['code', 'name', 'category_id', 'department_id', 'location_id', 'status'],
+      columns: ['code', 'name', 'category_id', 'site_id', 'department_id'],
       noDelete: true,
     },
   ),

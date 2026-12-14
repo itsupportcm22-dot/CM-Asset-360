@@ -1,13 +1,13 @@
 import { useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Printer } from 'lucide-react';
-import { Modal } from './ui';
+import { Modal, ErrorState, LoadingSkeleton } from './ui';
 import { parseChecklistEntries } from './PMChecklist';
-import { getMany, list } from '../services/data';
+import { all, getMany, list } from '../services/data';
 import { useSystemSettings } from '../services/settings';
-import { formatDate, t } from '../lib/locale';
+import { displayValue, fieldLabel, formatDate, t } from '../lib/locale';
 import { money, theme } from '../lib/theme';
-import type { Row } from '../types/domain';
+import type { Module, Row } from '../types/domain';
 
 export function PrintDocumentModal({
   kind,
@@ -324,6 +324,160 @@ export function PrintDocumentModal({
         <button type="button" className="primary" onClick={triggerPrint}>
           <Printer size={16} />
           พิมพ์ / บันทึกเป็น PDF
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+export function PrintListModal({
+  module,
+  columns,
+  options,
+  filterSummary,
+  onClose,
+}: {
+  module: Module;
+  columns: string[];
+  options: Parameters<typeof list>[1];
+  filterSummary: string[];
+  onClose: () => void;
+}) {
+  const settings = useSystemSettings();
+  const company = settings.data?.companyName ?? 'CM Asset 360';
+
+  const visibleFields = columns
+    .map((key) => module.fields.find((f) => f.key === key))
+    .filter((f): f is NonNullable<typeof f> => Boolean(f));
+
+  const dataQuery = useQuery({
+    queryKey: ['print-list', module.key, columns.join(','), options],
+    queryFn: async () => {
+      const rows = await all(module.key, options);
+      const refFields = visibleFields.filter((f) => f.ref);
+      const uniqueRefs = [...new Set(refFields.map((f) => f.ref!))];
+      const labelMaps: Record<string, Record<string, string>> = {};
+
+      await Promise.all(
+        uniqueRefs.map(async (ref) => {
+          const ids = new Set<string>();
+          for (const field of refFields.filter((f) => f.ref === ref)) {
+            for (const row of rows) {
+              const val = row[field.key];
+              if (val && typeof val === 'string') ids.add(val);
+            }
+          }
+          if (!ids.size) return;
+          const fetched = await getMany(ref, [...ids]);
+          labelMaps[ref] = Object.fromEntries(
+            fetched.map((item) => [
+              item.id,
+              String(item.name ?? item.code ?? item.description ?? item.id),
+            ]),
+          );
+        }),
+      );
+
+      return { rows, labelMaps };
+    },
+  });
+
+  useEffect(() => {
+    const cleanup = () => {
+      delete document.body.dataset.printMode;
+    };
+    window.addEventListener('afterprint', cleanup);
+    return () => {
+      cleanup();
+      window.removeEventListener('afterprint', cleanup);
+    };
+  }, []);
+
+  function triggerPrint() {
+    document.body.dataset.printMode = 'doc';
+    window.print();
+  }
+
+  const rows = dataQuery.data?.rows ?? [];
+  const labelMaps = dataQuery.data?.labelMaps ?? {};
+
+  return (
+    <Modal title={`ตัวอย่างก่อนพิมพ์ · ${module.title}`} onClose={onClose}>
+      {dataQuery.isPending ? (
+        <LoadingSkeleton />
+      ) : dataQuery.isError ? (
+        <ErrorState retry={() => void dataQuery.refetch()} />
+      ) : (
+        <div className="print-doc-sheet print-list-sheet">
+          <header className="print-doc-header">
+            <div className="print-doc-brand">
+              <img src={theme.logo} alt={company} className="print-doc-logo" />
+              <div>
+                <strong>{company}</strong>
+                <p className="muted">ระบบจัดการทรัพย์สินและซ่อมบำรุงองค์กร</p>
+              </div>
+            </div>
+            <div style={{ textAlign: 'right' }}>
+              <h3>รายงาน{module.title}</h3>
+              <p>วันที่พิมพ์: {formatDate(new Date().toISOString())}</p>
+              <p>จำนวนทั้งหมด: {rows.length.toLocaleString('th-TH')} รายการ</p>
+            </div>
+          </header>
+
+          <div className="print-list-filters">
+            <strong>เงื่อนไขการกรอง: </strong>
+            {filterSummary.length > 0 ? filterSummary.join(' · ') : 'ทั้งหมด (ไม่ระบุตัวกรอง)'}
+          </div>
+
+          {rows.length === 0 ? (
+            <p className="muted" style={{ textAlign: 'center', padding: '24px 0' }}>
+              ไม่พบรายการที่ตรงกับเงื่อนไขการกรอง
+            </p>
+          ) : (
+            <div className="print-list-table-wrap">
+              <table className="print-doc-table print-list-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 46, textAlign: 'center' }}>ลำดับ</th>
+                    {columns.map((key) => (
+                      <th key={key}>{fieldLabel(key, module.fields)}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((row, idx) => (
+                    <tr key={row.id}>
+                      <td style={{ textAlign: 'center' }}>{idx + 1}</td>
+                      {columns.map((key) => {
+                        const field = module.fields.find((f) => f.key === key);
+                        const raw = row[key];
+                        const text =
+                          field?.ref && raw && typeof raw === 'string'
+                            ? (labelMaps[field.ref]?.[raw] ?? raw)
+                            : displayValue(key, raw, module.key);
+                        return <td key={key}>{text}</td>;
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="form-actions no-print">
+        <button type="button" onClick={onClose}>
+          ปิด
+        </button>
+        <button
+          type="button"
+          className="primary"
+          disabled={dataQuery.isPending || dataQuery.isError || rows.length === 0}
+          onClick={triggerPrint}
+        >
+          <Printer size={16} />
+          พิมพ์ / บันทึกเป็น PDF ({rows.length.toLocaleString('th-TH')} รายการ)
         </button>
       </div>
     </Modal>

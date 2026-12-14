@@ -3271,6 +3271,33 @@ pre {
   height: 36px;
   margin-bottom: 6px;
 }
+.print-list-filters {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  background: #f5f7fa;
+  border: 1px solid #d9e2ec;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: #334e68;
+}
+.print-list-table-wrap {
+  max-height: 55vh;
+  overflow: auto;
+  border: 1px solid #cfd8e2;
+  border-radius: 4px;
+}
+.print-list-table {
+  margin: 0;
+  font-size: 12.5px;
+}
+.print-list-table thead th {
+  width: auto;
+  background: #eef3f8;
+  color: #102a43;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
 @media print {
   body[data-print-mode='doc'] .app-shell {
     display: none !important;
@@ -3292,6 +3319,18 @@ pre {
   body[data-print-mode='doc'] .print-doc-sheet {
     border: 0;
     padding: 0;
+  }
+  body[data-print-mode='doc'] .print-list-table-wrap {
+    max-height: none;
+    overflow: visible;
+    border: 0;
+  }
+  body[data-print-mode='doc'] .print-list-table thead {
+    display: table-header-group;
+  }
+  body[data-print-mode='doc'] .print-list-table tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .label-grid-thermal-70x40 {
     display: flex;

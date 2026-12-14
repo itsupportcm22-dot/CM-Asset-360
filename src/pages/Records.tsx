@@ -14,6 +14,7 @@ import {
   Trash2,
   SlidersHorizontal,
   QrCode,
+  Printer,
   RotateCcw,
   KeyRound,
   X,
@@ -35,6 +36,7 @@ import {
 import { RecordForm } from '../components/RecordForm';
 import { QuickViewDrawer } from '../components/QuickViewDrawer';
 import { CreateUserModal, ResetPasswordModal } from '../components/AdminUserModals';
+import { PrintListModal } from '../components/PrintDocuments';
 import { depreciation, sla } from '../lib/validation';
 import { money } from '../lib/theme';
 import { useLabels } from '../services/labels';
@@ -131,7 +133,7 @@ export async function exportRows(module: Module, filters: Parameters<typeof list
 
 function loadSavedColumns(moduleKey: string, fallback: string[]): string[] {
   try {
-    const raw = localStorage.getItem('cm-asset-360-cols:' + moduleKey);
+    const raw = localStorage.getItem('cm-asset-360-cols-v2:' + moduleKey);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) && parsed.length > 0 ? parsed.map(String) : fallback;
@@ -208,6 +210,7 @@ export default function Records({
   } | null>(null);
   const [deleting, setDeleting] = useState<Row | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [printOpen, setPrintOpen] = useState(false);
   const [selectedRoles, setSelectedRoles] = useState<string[]>([]);
   const [roleEditing, setRoleEditing] = useState<Row | null>(null);
   const [createUserOpen, setCreateUserOpen] = useState(() => initialNew && canCreateLiveUser);
@@ -272,7 +275,7 @@ export default function Records({
   // Persist user's column customization per module.
   useEffect(() => {
     try {
-      localStorage.setItem('cm-asset-360-cols:' + module.key, JSON.stringify(columns));
+      localStorage.setItem('cm-asset-360-cols-v2:' + module.key, JSON.stringify(columns));
     } catch {
       // Ignore storage quota errors.
     }
@@ -302,7 +305,7 @@ export default function Records({
       module.fields
         .filter((f) =>
           module.key === 'assets'
-            ? ['category_id', 'department_id', 'status', 'location_id', 'vendor_id'].includes(f.key)
+            ? ['category_id', 'site_id', 'department_id', 'status'].includes(f.key)
             : Boolean(f.options || f.ref),
         )
         .slice(0, 8),
@@ -397,6 +400,12 @@ export default function Records({
           <Upload size={16} />
           นำเข้า Excel
         </Link>
+      )}
+      {!embedded && (
+        <button type="button" onClick={() => setPrintOpen(true)}>
+          <Printer size={16} />
+          พิมพ์
+        </button>
       )}
       <button
         type="button"
@@ -963,6 +972,18 @@ export default function Records({
       )}
       {passwordEditing && !isDemo && manageRoles && (
         <ResetPasswordModal user={passwordEditing} onClose={() => setPasswordEditing(null)} />
+      )}
+      {printOpen && (
+        <PrintListModal
+          module={module}
+          columns={columns}
+          options={{ ...options, search }}
+          filterSummary={[
+            ...(search.trim() ? [`ค้นหา: "${search.trim()}"`] : []),
+            ...activeFilterChips.map((chip) => chip.label),
+          ]}
+          onClose={() => setPrintOpen(false)}
+        />
       )}
       {pending && (
         <ConfirmDialog
