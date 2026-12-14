@@ -77,14 +77,17 @@ $CollectBlock = {
     $itType = "Server"
   } elseif (($chassisTypes | Where-Object { $laptopChassis -contains $_ }).Count -gt 0) {
     $itType = "Laptop"
+  } elseif ($cs.Model -match 'ThinkPad|Latitude|EliteBook|ProBook|MacBook|XPS|ZenBook|IdeaPad|Surface|Laptop|Notebook') {
+    $itType = "Laptop"
   }
 
   # Format RAM and Storage
   $ramGb = if ($cs.TotalPhysicalMemory) { [math]::Round($cs.TotalPhysicalMemory / 1GB) } else { 0 }
   $diskSummary = ($disks | ForEach-Object {
     $gb = [math]::Round($_.Size / 1GB)
-    $label = if ($_.MediaType -match 'SSD' -or $_.Model -match 'NVMe|SSD') { 'SSD' } else { 'HDD' }
-    "${gb} GB ${label}"
+    $sizeText = if ($gb -ge 1000) { "$([math]::Round($gb / 1000, 1)) TB" } else { "$gb GB" }
+    $label = if ($_.MediaType -match 'SSD|Solid' -or $_.Model -match 'NVMe|SSD') { 'SSD' } else { 'HDD' }
+    "$sizeText $label"
   }) -join ' + '
 
   # Antivirus (Windows Security Center)
@@ -280,11 +283,20 @@ if ($OutFile) {
 }
 
 if ($Endpoint) {
+  # Ensure TLS 1.2+ on Windows PowerShell 5.1 (.NET 4.x) when posting to Supabase HTTPS endpoints.
+  try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  } catch {}
   $headers = @{ 'Content-Type' = 'application/json; charset=utf-8' }
   if ($Token) { $headers['x-agent-token'] = $Token }
   $utf8Bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-  $resp = Invoke-RestMethod -Uri $Endpoint -Method Post -Headers $headers -Body $utf8Bytes
-  if (-not $JsonOnly) { Write-Host "Uploaded $($results.Count) device(s) to $Endpoint -> $($resp | ConvertTo-Json -Compress)" }
+  try {
+    $resp = Invoke-RestMethod -Uri $Endpoint -Method Post -Headers $headers -Body $utf8Bytes -ErrorAction Stop
+    if (-not $JsonOnly) { Write-Host "Uploaded $($results.Count) device(s) to $Endpoint -> $($resp | ConvertTo-Json -Compress)" }
+  } catch {
+    [Console]::Error.WriteLine("UPLOAD_FAILED: $($_.Exception.Message)")
+    exit 1
+  }
 }
 
 if ($JsonOnly -or (-not $OutFile -and -not $Endpoint)) {

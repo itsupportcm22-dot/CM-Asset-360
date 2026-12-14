@@ -131,6 +131,7 @@ export default function LanDiscovery() {
   const [inspecting, setInspecting] = useState<DiscoveredDevice | null>(null);
   const [syncSoftware, setSyncSoftware] = useState(true);
   const [scanSummary, setScanSummary] = useState('');
+  const [agentToken, setAgentToken] = useState('');
 
   const canView = can(grants, 'assets', 'view');
   const canWrite = can(grants, 'assets', 'create') || can(grants, 'assets', 'update');
@@ -675,6 +676,18 @@ export default function LanDiscovery() {
   if (!canView) return <EmptyState text="คุณไม่มีสิทธิ์เข้าถึงระบบสแกนเครือข่าย LAN" />;
 
   const localEndpoint = `${window.location.origin}/api/lan/ingest`;
+  const supabaseBase = (import.meta.env.VITE_SUPABASE_URL ?? '').trim().replace(/\/+$/, '');
+  const cloudEndpoint = supabaseBase
+    ? `${supabaseBase}/functions/v1/agent-ingest`
+    : 'https://YOUR_PROJECT.supabase.co/functions/v1/agent-ingest';
+  const scriptDownloadHref = ifaceQuery.data
+    ? '/api/lan/agent-script'
+    : '/collect-windows-asset.ps1';
+  const tokenPlaceholder = agentToken.trim() || 'YOUR_AGENT_INGEST_TOKEN';
+  const cloudSingleCmd = `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -Endpoint "${cloudEndpoint}" -Token "${tokenPlaceholder}"`;
+  const cloudGpoCmd = `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "\\\\SERVER\\netlogon\\collect-windows-asset.ps1" -Endpoint "${cloudEndpoint}" -Token "${tokenPlaceholder}"`;
+  const cloudAdCmd = `powershell.exe -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -FromAD -Endpoint "${cloudEndpoint}" -Token "${tokenPlaceholder}"`;
+  const cloudTaskCmd = `schtasks /Create /TN "CM-Asset-360-Agent" /SC HOURLY /MO 1 /RU SYSTEM /RL HIGHEST /F /TR "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\\IT\\collect-windows-asset.ps1 -Endpoint '${cloudEndpoint}' -Token '${tokenPlaceholder}'"`;
   const copyText = async (text: string) => {
     const ok = await safeCopyText(text);
     if (ok) toast.success('คัดลอกคำสั่งแล้ว');
@@ -692,6 +705,14 @@ export default function LanDiscovery() {
         description="ค้นหาคอมพิวเตอร์และอุปกรณ์ในวง LAN อัตโนมัติ จับคู่กับทรัพย์สินเดิมด้วย Serial / MAC / Hostname และบันทึกเข้าทะเบียนอย่างปลอดภัย"
         breadcrumbs={[{ label: 'จัดการไอที' }, { label: 'สแกนเครือข่าย LAN' }]}
       >
+        <button
+          type="button"
+          disabled={dataQuery.isFetching}
+          onClick={() => void dataQuery.refetch()}
+        >
+          <RefreshCw size={15} />
+          {dataQuery.isFetching ? 'กำลังรีเฟรช…' : 'รีเฟรชรายการ'}
+        </button>
         {ifaceQuery.data && canWrite && (
           <>
             <button
@@ -756,15 +777,37 @@ export default function LanDiscovery() {
         <>
           <section className="panel padded" style={{ marginBottom: 18 }}>
             {ifaceQuery.isError ? (
-              <p className="notice" style={{ margin: 0 }}>
-                โหมดสแกนวง LAN โดยตรงทำงานเมื่อเปิดผ่านเซิร์ฟเวอร์ในเครื่อง (<code>npm run local</code>{' '}
-                หรือ <code>npm run dev</code>) — หากเปิดผ่าน Cloud Hosting สามารถใช้ปุ่ม{' '}
-                <strong>นำเข้าไฟล์ JSON</strong> ด้านบน หรือให้เครื่องพนักงานส่งข้อมูลผ่าน{' '}
-                <strong>
-                  PowerShell Agent → Supabase Edge Function (<code>agent-ingest</code>)
-                </strong>{' '}
-                ได้ทันที
-              </p>
+              <div
+                className="notice"
+                style={{
+                  margin: 0,
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                }}
+              >
+                <span>
+                  โหมดเว็บ Cloud — ส่งสเปกคอมพิวเตอร์ทั้งองค์กรเข้าหน้านี้ได้ทันทีผ่าน{' '}
+                  <strong>PowerShell Agent → Supabase Cloud</strong> (รับสเปกเต็ม + รายชื่อซอฟต์แวร์อัตโนมัติ)
+                  หรือกดปุ่ม <strong>นำเข้าไฟล์ JSON</strong> ด้านบน
+                </span>
+                <div className="actions" style={{ flexWrap: 'wrap' }}>
+                  <a
+                    className="button primary"
+                    href={scriptDownloadHref}
+                    download="collect-windows-asset.ps1"
+                  >
+                    <Download size={15} />
+                    ดาวน์โหลด Agent (.ps1)
+                  </a>
+                  <button type="button" onClick={() => setTab('agent')}>
+                    <Terminal size={15} />
+                    ดูคำสั่งติดตั้ง GPO / Cloud
+                  </button>
+                </div>
+              </div>
             ) : (
               <>
                 <div className="lan-scan-bar">
@@ -1208,83 +1251,109 @@ export default function LanDiscovery() {
               <Terminal size={19} />
               <h2>เก็บสเปกเครื่อง Windows อัตโนมัติ (CPU / RAM / SSD / Serial / OS / ซอฟต์แวร์)</h2>
             </div>
-            {ifaceQuery.data && (
-              <a className="button primary" href="/api/lan/agent-script" download="collect-windows-asset.ps1">
-                <Download size={16} />
-                ดาวน์โหลด collect-windows-asset.ps1
-              </a>
-            )}
+            <a
+              className="button primary"
+              href={scriptDownloadHref}
+              download="collect-windows-asset.ps1"
+            >
+              <Download size={16} />
+              ดาวน์โหลด collect-windows-asset.ps1
+            </a>
           </div>
           <p className="muted">
-            ไฟล์สคริปต์อยู่ที่ <code>scripts/collect-windows-asset.ps1</code> ไม่ต้องติดตั้งโปรแกรมเสริมบนเครื่องพนักงาน
-            สามารถเลือกวิธีเก็บข้อมูลได้ตามโครงสร้างเครือข่ายขององค์กร:
+            ไม่ต้องติดตั้งโปรแกรมเสริมบนเครื่องพนักงาน (รองรับ Windows 10/11 และ Windows Server)
+            ดึงสเปกฮาร์ดแวร์เต็ม + Serial + Antivirus + รายชื่อซอฟต์แวร์ที่ติดตั้งทั้งหมด และอัปเดตสถานะออนไลน์หน้ามอนิเตอร์อัตโนมัติ
           </p>
+
+          <div className="filters" style={{ marginBottom: 14 }}>
+            <label style={{ maxWidth: 420 }}>
+              <span>ใส่ AGENT_INGEST_TOKEN เพื่อสร้างคำสั่งพร้อมคัดลอก (ไม่ถูกบันทึกลงเบราว์เซอร์)</span>
+              <input
+                type="password"
+                autoComplete="off"
+                placeholder="วาง Token ที่ตั้งไว้ใน Supabase Secrets (ไม่บังคับ)"
+                value={agentToken}
+                onChange={(e) => setAgentToken(e.target.value)}
+              />
+            </label>
+          </div>
 
           <div className="agent-cards">
             <article className="agent-card">
-              <h3>
-                1. ส่งข้อมูลเข้าเครื่อง IT ในวง LAN (โหมดเปิดด้วย <code>npm run local:lan</code>)
-              </h3>
-              <p className="muted">รันบนเครื่องพนักงานแต่ละเครื่อง หรือใส่ใน GPO Logon Script เพื่อส่งข้อมูลเข้า Agent Inbox อัตโนมัติ</p>
-              <pre>{`powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -Endpoint "${localEndpoint}"`}</pre>
-              <button
-                type="button"
-                onClick={() =>
-                  void copyText(
-                    `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -Endpoint "${localEndpoint}"`,
-                  )
-                }
-              >
-                <Copy size={14} /> คัดลอกคำสั่ง
+              <h3>1. ส่งเข้า Supabase Cloud จากเครื่อง Windows (แนะนำ — 1 เครื่อง หรือ AD GPO)</h3>
+              <p className="muted">
+                ยิง HTTPS ขาออกเข้า <code>{cloudEndpoint}</code> โดยตรง ใช้ได้ทั้งในออฟฟิศ ต่างสาขา และ Notebook WFH
+              </p>
+              <p className="muted" style={{ marginBottom: 4 }}>
+                <strong>รันทดสอบบนเครื่องนี้ (วางไฟล์สคริปต์ในโฟลเดอร์เดียวกัน):</strong>
+              </p>
+              <pre>{cloudSingleCmd}</pre>
+              <div className="actions" style={{ flexWrap: 'wrap', marginBottom: 10 }}>
+                <button type="button" onClick={() => void copyText(cloudSingleCmd)}>
+                  <Copy size={14} /> คัดลอกคำสั่งทดสอบ 1 เครื่อง
+                </button>
+              </div>
+              <p className="muted" style={{ marginBottom: 4 }}>
+                <strong>วางใน Windows AD GPO (Logon / Startup Script):</strong>
+              </p>
+              <pre>{cloudGpoCmd}</pre>
+              <button type="button" onClick={() => void copyText(cloudGpoCmd)}>
+                <Copy size={14} /> คัดลอกคำสั่ง GPO
               </button>
             </article>
 
             <article className="agent-card">
-              <h3>2. กวาดสแกนทุกเครื่องใน Windows Active Directory จากเครื่อง IT เครื่องเดียว</h3>
-              <p className="muted">สำหรับองค์กรที่ใช้ Windows Domain + เปิด WinRM (รันด้วยสิทธิ์ Domain Admin)</p>
-              <pre>{`powershell.exe -ExecutionPolicy Bypass -File ".\\scripts\\collect-windows-asset.ps1" -FromAD -Endpoint "${localEndpoint}"`}</pre>
-              <button
-                type="button"
-                onClick={() =>
-                  void copyText(
-                    `powershell.exe -ExecutionPolicy Bypass -File ".\\scripts\\collect-windows-asset.ps1" -FromAD -Endpoint "${localEndpoint}"`,
-                  )
-                }
-              >
-                <Copy size={14} /> คัดลอกคำสั่ง
+              <h3>2. ตั้งส่งอัตโนมัติทุก 1 ชั่วโมง (Windows Scheduled Task → หน้า Monitor อัปเดตตลอด)</h3>
+              <p className="muted">
+                วางไฟล์ <code>collect-windows-asset.ps1</code> ไว้ที่ <code>C:\IT\collect-windows-asset.ps1</code> แล้วรันคำสั่งนี้ด้วยสิทธิ์ Administrator (หรือแจกผ่าน GPO)
+              </p>
+              <pre>{cloudTaskCmd}</pre>
+              <button type="button" onClick={() => void copyText(cloudTaskCmd)}>
+                <Copy size={14} /> คัดลอกคำสั่งสร้าง Scheduled Task
               </button>
             </article>
 
             <article className="agent-card">
-              <h3>3. ส่งเข้า Supabase Cloud อัตโนมัติ (แนะนำสำหรับองค์กรหลายสาขา / WFH)</h3>
-              <p className="muted">ส่งผ่าน Edge Function <code>supabase/functions/agent-ingest</code> ด้วย Write-only Token ที่ปลอดภัย</p>
-              <pre>{`powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "\\\\SERVER\\netlogon\\collect-windows-asset.ps1" -Endpoint "https://YOUR_PROJECT.supabase.co/functions/v1/agent-ingest" -Token "YOUR_AGENT_INGEST_TOKEN"`}</pre>
-              <button
-                type="button"
-                onClick={() =>
-                  void copyText(
-                    `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "\\\\SERVER\\netlogon\\collect-windows-asset.ps1" -Endpoint "https://YOUR_PROJECT.supabase.co/functions/v1/agent-ingest" -Token "YOUR_AGENT_INGEST_TOKEN"`,
-                  )
-                }
-              >
-                <Copy size={14} /> คัดลอกคำสั่ง
+              <h3>3. กวาดทุกเครื่องใน Windows Active Directory จากเครื่อง IT เครื่องเดียวขึ้น Cloud</h3>
+              <p className="muted">
+                สำหรับองค์กรที่ใช้ Windows Domain (รันด้วยสิทธิ์ Domain Admin — รองรับทั้ง WinRM และ WMI/DCOM)
+              </p>
+              <pre>{cloudAdCmd}</pre>
+              <button type="button" onClick={() => void copyText(cloudAdCmd)}>
+                <Copy size={14} /> คัดลอกคำสั่งกวาด AD ขึ้น Cloud
               </button>
             </article>
 
             <article className="agent-card">
-              <h3>4. โหมดออฟไลน์ส่งออกเป็นไฟล์ JSON (สำหรับเครื่องในไลน์ผลิตที่แยกเครือข่าย)</h3>
-              <p className="muted">รันเก็บไฟล์ใส่แฟลชไดรฟ์ แล้วกดปุ่ม "นำเข้าไฟล์ JSON" ด้านบน</p>
+              <h3>4. โหมดออฟไลน์ส่งออก JSON (หรือส่งเข้า Local LAN Server)</h3>
+              <p className="muted">
+                สำหรับเครื่องที่ไม่มีอินเทอร์เน็ต/แยกวงเครือข่าย: รันเก็บไฟล์ <code>.json</code> แล้วกดปุ่ม &ldquo;นำเข้าไฟล์ JSON&rdquo; ด้านบน
+              </p>
               <pre>{`powershell.exe -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -OutFile ".\\pc-inventory.json"`}</pre>
-              <button
-                type="button"
-                onClick={() =>
-                  void copyText(
-                    `powershell.exe -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -OutFile ".\\pc-inventory.json"`,
-                  )
-                }
-              >
-                <Copy size={14} /> คัดลอกคำสั่ง
-              </button>
+              <div className="actions" style={{ flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText(
+                      `powershell.exe -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -OutFile ".\\pc-inventory.json"`,
+                    )
+                  }
+                >
+                  <Copy size={14} /> คัดลอกคำสั่งออกไฟล์ JSON
+                </button>
+                {ifaceQuery.data && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText(
+                        `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -Endpoint "${localEndpoint}"`,
+                      )
+                    }
+                  >
+                    <Copy size={14} /> คัดลอกคำสั่งส่งเข้า Local Server
+                  </button>
+                )}
+              </div>
             </article>
           </div>
         </section>

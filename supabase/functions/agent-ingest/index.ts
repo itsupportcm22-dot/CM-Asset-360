@@ -1,7 +1,20 @@
 // Supabase Edge Function: Windows Inventory Agent & LAN Discovery Ingest
 // Deploy: supabase functions deploy agent-ingest --no-verify-jwt (secured with AGENT_INGEST_TOKEN)
 
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { createClient } from 'npm:@supabase/supabase-js@2';
+
+const corsHeaders: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'content-type, x-agent-token',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+
+function jsonResponse(payload: Record<string, unknown>, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
+}
 
 const ALLOWED_IT_TYPES = new Set([
   'Desktop',
@@ -40,7 +53,14 @@ function normalizePrivateIp(raw: unknown): string | null {
   const parts = ip.split('.').map(Number);
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
   const [a, b] = parts;
-  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ? ip : null;
+  return (
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127)
+  )
+    ? ip
+    : null;
 }
 
 function clip(raw: unknown, max: number): string | null {
@@ -65,39 +85,32 @@ function buildFingerprint(d: Record<string, unknown>, mac: string | null, ip: st
 }
 
 Deno.serve(async (req) => {
+  if (req.method === 'OPTIONS') {
+    return new Response('ok', { headers: corsHeaders });
+  }
   if (req.method !== 'POST') {
-    return new Response(JSON.stringify({ error: 'Method not allowed' }), {
-      status: 405,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return jsonResponse({ error: 'Method not allowed' }, 405);
   }
 
   const expectedToken = Deno.env.get('AGENT_INGEST_TOKEN')?.trim();
   if (!expectedToken || !constantTimeEqual(req.headers.get('x-agent-token'), expectedToken)) {
-    return new Response(JSON.stringify({ error: 'Unauthorized agent token' }), {
-      status: 401,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return jsonResponse({ error: 'Unauthorized agent token' }, 401);
   }
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL');
   const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
   if (!supabaseUrl || !serviceKey) {
-    return new Response(JSON.stringify({ error: 'Server misconfigured' }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return jsonResponse({ error: 'Server misconfigured' }, 500);
   }
 
-  const admin = createClient(supabaseUrl, serviceKey);
+  const admin = createClient(supabaseUrl, serviceKey, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
   let body: unknown;
   try {
     body = await req.json();
   } catch {
-    return new Response(JSON.stringify({ error: 'Invalid JSON payload' }), {
-      status: 400,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return jsonResponse({ error: 'Invalid JSON payload' }, 400);
   }
 
   const rawList: Record<string, unknown>[] = Array.isArray(body)
@@ -109,10 +122,7 @@ Deno.serve(async (req) => {
         : [];
 
   if (!rawList.length || rawList.length > 500) {
-    return new Response(JSON.stringify({ error: 'Expected 1 to 500 devices' }), {
-      status: 400,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return jsonResponse({ error: 'Expected 1 to 500 devices' }, 400);
   }
 
   let processed = 0;
@@ -206,7 +216,5 @@ Deno.serve(async (req) => {
     }
   }
 
-  return new Response(JSON.stringify({ ok: true, received: processed, failed }), {
-    headers: { 'Content-Type': 'application/json' },
-  });
+  return jsonResponse({ ok: true, received: processed, failed }, 200);
 });
