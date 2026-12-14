@@ -16,6 +16,7 @@ import {
   User,
   Calendar,
   Tag,
+  Camera,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Module, Row, Value } from '../types/domain';
@@ -38,6 +39,7 @@ import { PrintDocumentModal } from '../components/PrintDocuments';
 import { PMChecklist } from '../components/PMChecklist';
 import { EmployeeClearance } from '../components/EmployeeClearance';
 import { ItQuickTools } from '../components/ItQuickTools';
+import { QuickRepairModal } from '../components/QuickRepairModal';
 import { useAuth } from '../app/auth';
 import { can, friendlyError } from '../lib/permissions';
 import { depreciation, sla } from '../lib/validation';
@@ -208,6 +210,7 @@ export default function Detail({
   const [laborCost, setLaborCost] = useState('');
   const [showEmpty, setShowEmpty] = useState(false);
   const [printDoc, setPrintDoc] = useState<'handover' | 'work_order' | null>(null);
+  const [quickRepairOpen, setQuickRepairOpen] = useState(false);
   const [tab, setTab] = useState('Overview');
   const [form, setForm] = useState<Module | null>(null);
   const [duplicating, setDuplicating] = useState(false);
@@ -248,6 +251,7 @@ export default function Detail({
     setCompleteOpen(false);
     setPending(null);
     setPrintDoc(null);
+    setQuickRepairOpen(false);
   }, [id, module.key]);
 
   const query = useQuery({
@@ -403,8 +407,13 @@ export default function Detail({
         {module.key === 'assets' &&
           !isDisposedAsset &&
           can(grants, 'maintenance_requests', 'create') && (
-            <button type="button" onClick={() => setForm(byKey.maintenance_requests)}>
-              แจ้งปัญหา
+            <button
+              type="button"
+              className={!can(grants, module.key, 'update') ? 'primary' : undefined}
+              onClick={() => setQuickRepairOpen(true)}
+            >
+              <Camera size={15} />
+              แจ้งซ่อมด่วน
             </button>
           )}
         {module.key === 'assets' && (
@@ -1131,6 +1140,21 @@ export default function Detail({
           row={row}
           labels={labels}
           onClose={() => setPrintDoc(null)}
+        />
+      )}
+      {quickRepairOpen && module.key === 'assets' && (
+        <QuickRepairModal
+          asset={row}
+          locationText={
+            [
+              labels.site_id?.[String(row.site_id)],
+              labels.department_id?.[String(row.department_id)],
+              labels.location_id?.[String(row.location_id)],
+            ]
+              .filter(Boolean)
+              .join(' · ') || undefined
+          }
+          onClose={() => setQuickRepairOpen(false)}
         />
       )}
     </>

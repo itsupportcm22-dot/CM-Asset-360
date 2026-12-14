@@ -308,5 +308,94 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ ok: true });
   }
 
+  // ── Action 3: List Auth account statuses (banned / last sign-in) ────────────
+  if (action === 'list_auth_status') {
+    if (!hasGrant(grants, 'roles', 'manage') || !hasGrant(grants, 'profiles', 'view')) {
+      return jsonResponse({ error: 'คุณไม่มีสิทธิ์ดูสถานะบัญชีผู้ใช้งาน' }, 403);
+    }
+
+    const statuses: Record<
+      string,
+      { banned: boolean; banned_until: string | null; last_sign_in_at: string | null }
+    > = {};
+    const nowMs = Date.now();
+    let page = 1;
+    const perPage = 1000;
+    while (page <= 20) {
+      const { data, error } = await admin.auth.admin.listUsers({ page, perPage });
+      if (error) {
+        return jsonResponse({ error: `โหลดสถานะบัญชีไม่สำเร็จ: ${error.message}` }, 500);
+      }
+      const users = data?.users ?? [];
+      for (const u of users) {
+        const bannedUntil = u.banned_until ?? null;
+        const banned = Boolean(bannedUntil && new Date(bannedUntil).getTime() > nowMs);
+        statuses[u.id] = {
+          banned,
+          banned_until: bannedUntil,
+          last_sign_in_at: u.last_sign_in_at ?? null,
+        };
+      }
+      if (users.length < perPage) break;
+      page++;
+    }
+
+    return jsonResponse({ ok: true, statuses });
+  }
+
+  // ── Action 4: Ban / unban (disable / enable) an Auth user account ───────────
+  if (action === 'set_ban') {
+    if (!hasGrant(grants, 'roles', 'manage') || !hasGrant(grants, 'profiles', 'update')) {
+      return jsonResponse(
+        { error: 'คุณไม่มีสิทธิ์ระงับหรือเปิดใช้งานบัญชีผู้ใช้งาน (ต้องเป็นผู้ดูแลระบบสูงสุด)' },
+        403,
+      );
+    }
+
+    const userId = String(body.user_id ?? '').trim();
+    const banned = body.banned === true;
+    if (!UUID_RE.test(userId)) {
+      return jsonResponse({ error: 'รหัสผู้ใช้งานไม่ถูกต้อง' }, 400);
+    }
+    if (userId === caller.id && banned) {
+      return jsonResponse({ error: 'ไม่สามารถระงับบัญชีของตนเองได้' }, 400);
+    }
+
+    const { data: targetProfile, error: targetErr } = await admin
+      .from('profiles')
+      .select('id, email')
+      .eq('id', userId)
+      .maybeSingle();
+    if (targetErr || !targetProfile) {
+      return jsonResponse({ error: 'ไม่พบผู้ใช้งานในระบบ' }, 404);
+    }
+
+    const { data: updated, error: updateErr } = await admin.auth.admin.updateUserById(userId, {
+      ban_duration: banned ? '876000h' : 'none',
+    });
+    if (updateErr) {
+      return jsonResponse(
+        {
+          error: `${banned ? 'ระงับบัญชี' : 'เปิดใช้งานบัญชี'}ไม่สำเร็จ: ${updateErr.message}`,
+        },
+        400,
+      );
+    }
+
+    await admin.from('audit_logs').insert({
+      module: 'profiles',
+      entity_id: userId,
+      action: 'UPDATE',
+      actor_id: caller.id,
+      new_value: { account_banned: banned, email: targetProfile.email },
+    });
+
+    return jsonResponse({
+      ok: true,
+      banned,
+      banned_until: updated.user?.banned_until ?? null,
+    });
+  }
+
   return jsonResponse({ error: 'ไม่รองรับคำสั่งนี้' }, 400);
 });

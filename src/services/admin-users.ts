@@ -85,6 +85,31 @@ export async function resetUserPassword(userId: string, password: string): Promi
   );
 }
 
+export type AuthUserStatus = {
+  banned: boolean;
+  banned_until: string | null;
+  last_sign_in_at: string | null;
+};
+
+export async function fetchUsersAuthStatus(): Promise<Record<string, AuthUserStatus>> {
+  const res = await invokeAdminUsers<{ ok: boolean; statuses: Record<string, AuthUserStatus> }>(
+    { action: 'list_auth_status' },
+    'โหลดสถานะบัญชีผู้ใช้งานไม่สำเร็จ',
+  );
+  return res.statuses ?? {};
+}
+
+export async function setUserBanned(userId: string, banned: boolean): Promise<void> {
+  await invokeAdminUsers<{ ok: boolean; banned: boolean }>(
+    {
+      action: 'set_ban',
+      user_id: userId,
+      banned,
+    },
+    banned ? 'ระงับบัญชีผู้ใช้งานไม่สำเร็จ' : 'เปิดใช้งานบัญชีผู้ใช้งานไม่สำเร็จ',
+  );
+}
+
 /**
  * Generates an easy-to-share random initial password containing upper, lower, digit, and symbol
  * while excluding lookalike characters (0/O, 1/l/I).

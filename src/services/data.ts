@@ -158,9 +158,26 @@ export async function getMany(key: string, ids: string[]): Promise<Row[]> {
     const idSet = new Set(unique);
     return ((await loadLocal()).tables[key] ?? []).filter((r) => idSet.has(r.id));
   }
-  const { data, error } = await supabase!.from(key).select('*').in('id', unique);
-  if (error) throw error;
-  return (data ?? []) as Row[];
+  // Batch large ID lists so PostgREST query URLs stay well below HTTP 414 URI limits.
+  const CHUNK_SIZE = 100;
+  const CONCURRENCY = 4;
+  const chunks: string[][] = [];
+  for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
+    chunks.push(unique.slice(i, i + CHUNK_SIZE));
+  }
+  const out: Row[] = [];
+  for (let i = 0; i < chunks.length; i += CONCURRENCY) {
+    const batch = chunks.slice(i, i + CONCURRENCY);
+    const results = await Promise.all(
+      batch.map(async (chunk) => {
+        const { data, error } = await supabase!.from(key).select('*').in('id', chunk);
+        if (error) throw error;
+        return (data ?? []) as Row[];
+      }),
+    );
+    for (const rows of results) out.push(...rows);
+  }
+  return out;
 }
 
 export async function save(

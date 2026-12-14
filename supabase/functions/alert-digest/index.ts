@@ -1,7 +1,7 @@
 // Supabase Edge Function: Daily / Real-time Alert Digest (LINE Messaging API, Webhook, Email)
 // Deploy with: supabase functions deploy alert-digest --no-verify-jwt (protect with ALERT_CRON_SECRET)
 
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { createClient } from 'npm:@supabase/supabase-js@2';
 
 type AlertRow = {
   kind: string;

@@ -6,6 +6,7 @@ import {
   QrCode,
   Plus,
   Download,
+  Printer,
   CheckCircle2,
   AlertTriangle,
   XCircle,
@@ -27,6 +28,7 @@ import {
 } from '../components/ui';
 import { ReferenceSelect } from '../components/RecordForm';
 import { Scanner } from '../components/Scanner';
+import { PrintStocktakeModal } from '../components/PrintDocuments';
 import { formatDate, t } from '../lib/locale';
 import type { Row } from '../types/domain';
 
@@ -44,6 +46,7 @@ export default function Stocktake() {
   const [quickScan, setQuickScan] = useState('');
   const quickScanRef = useRef<HTMLInputElement>(null);
   const [filterStatus, setFilterStatus] = useState('');
+  const [printOpen, setPrintOpen] = useState(false);
   const [finalizeOpen, setFinalizeOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -70,14 +73,18 @@ export default function Stocktake() {
     queryKey: ['stocktake-items', activeSession?.id],
     enabled: Boolean(activeSession?.id),
     queryFn: async () => {
-      const [items, assets, locations] = await Promise.all([
+      const [items, assets, locations, sites, departments] = await Promise.all([
         all('stocktake_items', { filters: { session_id: activeSession!.id } }),
         all('assets'),
         all('locations'),
+        all('sites').catch(() => [] as Row[]),
+        all('departments').catch(() => [] as Row[]),
       ]);
       const assetMap = Object.fromEntries(assets.map((a) => [a.id, a]));
       const locMap = Object.fromEntries(locations.map((l) => [l.id, String(l.name)]));
-      return { items, assetMap, locMap };
+      const siteMap = Object.fromEntries(sites.map((s) => [s.id, String(s.name)]));
+      const deptMap = Object.fromEntries(departments.map((d) => [d.id, String(d.name)]));
+      return { items, assetMap, locMap, siteMap, deptMap };
     },
   });
 
@@ -304,6 +311,16 @@ export default function Stocktake() {
         description="สร้างรอบตรวจนับ สแกน QR/บาร์โค้ดหน้างาน ตรวจสอบทรัพย์สินผิดสถานที่หรือสูญหาย และส่งออกรายงานบัญชี"
         breadcrumbs={[{ label: 'จัดการทรัพย์สิน' }, { label: 'ตรวจนับทรัพย์สิน' }]}
       >
+        {activeSession && (
+          <button
+            type="button"
+            disabled={busy || itemsQuery.isLoading || !items.length}
+            onClick={() => setPrintOpen(true)}
+          >
+            <Printer size={16} />
+            พิมพ์รายงาน (PDF)
+          </button>
+        )}
         {activeSession && canExport && (
           <button type="button" disabled={busy} onClick={() => void exportAuditExcel()}>
             <Download size={16} />
@@ -598,6 +615,50 @@ export default function Stocktake() {
           continuous
           onClose={() => setScanModal(false)}
           onDetectAssetId={(id) => void handleScannedAssetId(id)}
+        />
+      )}
+
+      {printOpen && activeSession && itemsQuery.data && (
+        <PrintStocktakeModal
+          session={activeSession}
+          scopeText={
+            [
+              activeSession.site_id
+                ? `สาขา: ${itemsQuery.data.siteMap[String(activeSession.site_id)] ?? String(activeSession.site_id)}`
+                : '',
+              activeSession.department_id
+                ? `แผนก: ${itemsQuery.data.deptMap[String(activeSession.department_id)] ?? String(activeSession.department_id)}`
+                : '',
+              activeSession.location_id
+                ? `สถานที่: ${itemsQuery.data.locMap[String(activeSession.location_id)] ?? String(activeSession.location_id)}`
+                : '',
+            ]
+              .filter(Boolean)
+              .join(' · ') || 'ทุกสาขา / ทุกแผนก'
+          }
+          filterLabel={
+            filterStatus === 'Pending'
+              ? 'เฉพาะรอตรวจนับ'
+              : filterStatus
+                ? `เฉพาะ ${t(filterStatus)}`
+                : 'ทุกรายการในรอบตรวจนับ'
+          }
+          counts={counts}
+          items={visibleItems.map((item) => {
+            const asset = itemsQuery.data!.assetMap[String(item.asset_id)];
+            return {
+              id: item.id,
+              assetCode: String(asset?.code ?? item.asset_id),
+              assetName: String(asset?.name ?? '—'),
+              serialNumber: String(asset?.serial_number ?? ''),
+              expectedLocation:
+                itemsQuery.data!.locMap[String(item.expected_location_id ?? '')] ?? '—',
+              statusLabel: item.status === 'Pending' ? 'รอตรวจนับ' : t(String(item.status)),
+              scannedAt: item.scanned_at ? formatDate(item.scanned_at, true) : '—',
+              notes: String(item.notes ?? ''),
+            };
+          })}
+          onClose={() => setPrintOpen(false)}
         />
       )}
 

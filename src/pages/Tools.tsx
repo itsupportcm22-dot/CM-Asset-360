@@ -1,12 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Building2, FolderTree, Wrench, Database, ArrowRight } from 'lucide-react';
+import { Building2, FolderTree, Wrench, Database, ArrowRight, Printer } from 'lucide-react';
 import { modules, byKey, masterKeys } from '../lib/modules';
 import { masterDataSections, reportGroupOrder } from '../lib/navigation';
-import { getMany, list } from '../services/data';
+import { all, getMany, list } from '../services/data';
 import { useLabels } from '../services/labels';
 import { PageHeader, ErrorState, LoadingSkeleton, EmptyState, StatusBadge } from '../components/ui';
 import { QRLabel, type LabelSize } from '../components/QRLabel';
+import { PrintListModal } from '../components/PrintDocuments';
 import { useSystemSettings } from '../services/settings';
 import { exportRows } from './Records';
 import { can, friendlyError } from '../lib/permissions';
@@ -15,6 +16,8 @@ import { toast } from 'sonner';
 import { Link, useSearchParams } from 'react-router-dom';
 import { displayValue, fieldLabel } from '../lib/locale';
 import type { Row } from '../types/domain';
+
+const MAX_QR_BULK_SELECT = 500;
 
 export function Reports() {
   const { grants } = useAuth();
@@ -35,9 +38,13 @@ export function Reports() {
   const [key, setKey] = useState(firstReportKey);
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
+  const [siteFilter, setSiteFilter] = useState('');
+  const [deptFilter, setDeptFilter] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('');
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [busy, setBusy] = useState(false);
+  const [printOpen, setPrintOpen] = useState(false);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedSearch(search), 220);
@@ -49,10 +56,62 @@ export function Reports() {
   }, [firstReportKey, key]);
 
   const activeModule = byKey[key];
+  const hasSiteField = Boolean(activeModule?.fields.some((f) => f.key === 'site_id'));
+  const hasDeptField = Boolean(activeModule?.fields.some((f) => f.key === 'department_id'));
+  const hasCategoryField = Boolean(activeModule?.fields.some((f) => f.key === 'category_id'));
+
+  const refLists = useQuery({
+    queryKey: ['report-filter-refs'],
+    staleTime: 60_000,
+    queryFn: async () => {
+      const [sites, departments, categories] = await Promise.all([
+        all('sites').catch(() => [] as Row[]),
+        all('departments').catch(() => [] as Row[]),
+        all('asset_categories').catch(() => [] as Row[]),
+      ]);
+      return { sites, departments, categories };
+    },
+  });
+
+  const visibleDepartments = useMemo(() => {
+    const depts = refLists.data?.departments ?? [];
+    if (!siteFilter || !hasSiteField) return depts;
+    return depts.filter((d) => String(d.site_id ?? '') === siteFilter);
+  }, [refLists.data?.departments, siteFilter, hasSiteField]);
+
+  const activeFilters = useMemo(() => {
+    const f: Record<string, string> = {};
+    if (hasSiteField && siteFilter) f.site_id = siteFilter;
+    if (hasDeptField && deptFilter) f.department_id = deptFilter;
+    if (hasCategoryField && categoryFilter) f.category_id = categoryFilter;
+    return f;
+  }, [hasSiteField, hasDeptField, hasCategoryField, siteFilter, deptFilter, categoryFilter]);
+
+  const filterSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (from) parts.push(`ตั้งแต่: ${from}`);
+    if (to) parts.push(`ถึง: ${to}`);
+    if (activeFilters.site_id) {
+      const name = refLists.data?.sites.find((s) => s.id === activeFilters.site_id)?.name;
+      if (name) parts.push(`สาขา: ${String(name)}`);
+    }
+    if (activeFilters.department_id) {
+      const name = refLists.data?.departments.find((d) => d.id === activeFilters.department_id)?.name;
+      if (name) parts.push(`แผนก: ${String(name)}`);
+    }
+    if (activeFilters.category_id) {
+      const name = refLists.data?.categories.find((c) => c.id === activeFilters.category_id)?.name;
+      if (name) parts.push(`หมวดหมู่: ${String(name)}`);
+    }
+    if (debouncedSearch.trim()) parts.push(`คำค้น: "${debouncedSearch.trim()}"`);
+    return parts;
+  }, [from, to, activeFilters, refLists.data, debouncedSearch]);
+
   const query = useQuery({
-    queryKey: ['report', key, from, to, debouncedSearch],
+    queryKey: ['report', key, from, to, debouncedSearch, activeFilters],
     enabled: Boolean(activeModule),
-    queryFn: () => list(key, { from, to, search: debouncedSearch, size: 100 }),
+    queryFn: () =>
+      list(key, { from, to, search: debouncedSearch, filters: activeFilters, size: 100 }),
   });
 
   const labels = useLabels(
@@ -90,7 +149,15 @@ export function Reports() {
         <div className="filters">
           <label>
             รายงาน
-            <select value={key} onChange={(e) => setKey(e.target.value)}>
+            <select
+              value={key}
+              onChange={(e) => {
+                setKey(e.target.value);
+                setSiteFilter('');
+                setDeptFilter('');
+                setCategoryFilter('');
+              }}
+            >
               {groupedReports.map((group) => (
                 <optgroup label={group.label} key={group.label}>
                   {group.items.map((m) => (
@@ -111,6 +178,55 @@ export function Reports() {
               )}
             </select>
           </label>
+          {hasSiteField && (
+            <label>
+              สาขา
+              <select
+                value={siteFilter}
+                onChange={(e) => {
+                  const nextSite = e.target.value;
+                  setSiteFilter(nextSite);
+                  if (nextSite && deptFilter) {
+                    const dept = refLists.data?.departments.find((d) => d.id === deptFilter);
+                    if (dept && String(dept.site_id ?? '') !== nextSite) setDeptFilter('');
+                  }
+                }}
+              >
+                <option value="">ทุกสาขา</option>
+                {(refLists.data?.sites ?? []).map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {String(s.name)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {hasDeptField && (
+            <label>
+              แผนก
+              <select value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)}>
+                <option value="">ทุกแผนก</option>
+                {visibleDepartments.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {String(d.name)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {hasCategoryField && (
+            <label>
+              หมวดหมู่
+              <select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)}>
+                <option value="">ทุกหมวดหมู่</option>
+                {(refLists.data?.categories ?? []).map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {String(c.name)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label>
             สร้างตั้งแต่วันที่
             <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
@@ -123,12 +239,15 @@ export function Reports() {
             ค้นหา
             <input value={search} onChange={(e) => setSearch(e.target.value)} />
           </label>
-          {(from || to || search) && (
+          {(from || to || search || siteFilter || deptFilter || categoryFilter) && (
             <button
               type="button"
               onClick={() => {
                 setFrom('');
                 setTo('');
+                setSiteFilter('');
+                setDeptFilter('');
+                setCategoryFilter('');
                 setSearch('');
                 setDebouncedSearch('');
               }}
@@ -138,13 +257,26 @@ export function Reports() {
           )}
           <button
             type="button"
+            disabled={!activeModule || busy || !query.data?.rows.length}
+            onClick={() => setPrintOpen(true)}
+          >
+            <Printer size={15} />
+            พิมพ์ / PDF
+          </button>
+          <button
+            type="button"
             className="primary"
             disabled={!activeModule || busy}
             onClick={async () => {
               if (!activeModule) return;
               setBusy(true);
               try {
-                await exportRows(activeModule, { from, to, search });
+                await exportRows(activeModule, {
+                  from,
+                  to,
+                  search: debouncedSearch,
+                  filters: activeFilters,
+                });
                 toast.success('ดาวน์โหลดไฟล์ส่งออกแล้ว');
               } catch (e) {
                 toast.error(friendlyError(e));
@@ -196,6 +328,15 @@ export function Reports() {
           </>
         )}
       </section>
+      {printOpen && activeModule && (
+        <PrintListModal
+          module={activeModule}
+          columns={activeModule.columns}
+          options={{ from, to, search: debouncedSearch, filters: activeFilters }}
+          filterSummary={filterSummary}
+          onClose={() => setPrintOpen(false)}
+        />
+      )}
     </>
   );
 }
@@ -205,6 +346,10 @@ export function Labels() {
   const [searchParams] = useSearchParams();
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [siteFilter, setSiteFilter] = useState('');
+  const [deptFilter, setDeptFilter] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('');
+  const [selectingAll, setSelectingAll] = useState(false);
   const [selectedMap, setSelectedMap] = useState<Record<string, Row>>({});
   const [labelSize, setLabelSize] = useState<LabelSize>('a4');
   const [showBarcode, setShowBarcode] = useState(true);
@@ -216,10 +361,44 @@ export function Labels() {
     return () => clearTimeout(timer);
   }, [search]);
 
-  const query = useQuery({
-    queryKey: ['qr', debouncedSearch],
+  const refLists = useQuery({
+    queryKey: ['qr-filter-refs'],
     enabled: canView,
-    queryFn: () => list('assets', { search: debouncedSearch, size: 100 }),
+    staleTime: 60_000,
+    queryFn: async () => {
+      const [sites, departments, categories] = await Promise.all([
+        all('sites').catch(() => [] as Row[]),
+        all('departments').catch(() => [] as Row[]),
+        all('asset_categories').catch(() => [] as Row[]),
+      ]);
+      return {
+        sites,
+        departments,
+        categories,
+        siteMap: Object.fromEntries(sites.map((s) => [s.id, String(s.name)])),
+        deptMap: Object.fromEntries(departments.map((d) => [d.id, String(d.name)])),
+      };
+    },
+  });
+
+  const visibleDepartments = useMemo(() => {
+    const depts = refLists.data?.departments ?? [];
+    if (!siteFilter) return depts;
+    return depts.filter((d) => String(d.site_id ?? '') === siteFilter);
+  }, [refLists.data?.departments, siteFilter]);
+
+  const filters = useMemo(() => {
+    const f: Record<string, string> = {};
+    if (siteFilter) f.site_id = siteFilter;
+    if (deptFilter) f.department_id = deptFilter;
+    if (categoryFilter) f.category_id = categoryFilter;
+    return f;
+  }, [siteFilter, deptFilter, categoryFilter]);
+
+  const query = useQuery({
+    queryKey: ['qr', debouncedSearch, filters],
+    enabled: canView,
+    queryFn: () => list('assets', { search: debouncedSearch, filters, size: 100 }),
   });
 
   useEffect(() => {
@@ -247,6 +426,31 @@ export function Labels() {
   if (!canView) return <EmptyState text="คุณไม่มีสิทธิ์เข้าถึงหน้าพิมพ์ป้ายทรัพย์สิน" />;
 
   const selectedList = Object.values(selectedMap);
+  const totalMatched = query.data?.count ?? 0;
+
+  async function selectAllMatching() {
+    setSelectingAll(true);
+    try {
+      const rows = await all('assets', { search: debouncedSearch, filters });
+      const capped = rows.slice(0, MAX_QR_BULK_SELECT);
+      setSelectedMap((prev) => {
+        const next = { ...prev };
+        for (const row of capped) next[row.id] = row;
+        return next;
+      });
+      if (rows.length > MAX_QR_BULK_SELECT) {
+        toast.warning(
+          `เลือกสูงสุด ${MAX_QR_BULK_SELECT} รายการต่อครั้ง (พบทั้งหมด ${rows.length.toLocaleString('th-TH')} รายการ) แนะนำกรองตามแผนกเพื่อพิมพ์เป็นชุด`,
+        );
+      } else {
+        toast.success(`เลือกทรัพย์สินที่ตรงตัวกรองแล้ว ${capped.length.toLocaleString('th-TH')} รายการ`);
+      }
+    } catch (e) {
+      toast.error(friendlyError(e));
+    } finally {
+      setSelectingAll(false);
+    }
+  }
 
   function printSelectedLabels() {
     document.body.dataset.printMode = 'qr';
@@ -273,7 +477,54 @@ export function Labels() {
         <div className="filters import-module-bar">
           <label>
             <span>ค้นหาทรัพย์สิน</span>
-            <input value={search} onChange={(e) => setSearch(e.target.value)} />
+            <input
+              placeholder="รหัส, ชื่อ, S/N…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </label>
+          <label>
+            <span>สาขา</span>
+            <select
+              value={siteFilter}
+              onChange={(e) => {
+                const nextSite = e.target.value;
+                setSiteFilter(nextSite);
+                if (nextSite && deptFilter) {
+                  const dept = refLists.data?.departments.find((d) => d.id === deptFilter);
+                  if (dept && String(dept.site_id ?? '') !== nextSite) setDeptFilter('');
+                }
+              }}
+            >
+              <option value="">ทุกสาขา</option>
+              {(refLists.data?.sites ?? []).map((s) => (
+                <option key={s.id} value={s.id}>
+                  {String(s.name)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            <span>แผนก</span>
+            <select value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)}>
+              <option value="">ทุกแผนก</option>
+              {visibleDepartments.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {String(d.name)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            <span>หมวดหมู่</span>
+            <select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)}>
+              <option value="">ทุกหมวดหมู่</option>
+              {(refLists.data?.categories ?? []).map((c) => (
+                <option key={c.id} value={c.id}>
+                  {String(c.name)}
+                </option>
+              ))}
+            </select>
           </label>
           <label>
             <span>ขนาดป้ายสติกเกอร์</span>
@@ -293,10 +544,11 @@ export function Labels() {
           </label>
         </div>
         <p className="muted" style={{ marginTop: 8 }}>
-          แสดงทรัพย์สินที่ตรงเงื่อนไขสูงสุด 100 รายการ · เลือกไว้แล้ว {selectedList.length} รายการ
-          (รายการที่เลือกจะยังคงอยู่เมื่อเปลี่ยนคำค้น)
+          พบทั้งหมด {totalMatched.toLocaleString('th-TH')} รายการ (แสดงตัวอย่างสูงสุด 100 แถว) ·
+          เลือกไว้แล้ว {selectedList.length.toLocaleString('th-TH')} รายการ
+          (รายการที่เลือกจะยังคงอยู่เมื่อเปลี่ยนตัวกรอง)
         </p>
-        <div className="actions" style={{ marginBottom: 12 }}>
+        <div className="actions" style={{ marginBottom: 12, flexWrap: 'wrap' }}>
           <button
             type="button"
             disabled={!query.data?.rows.length}
@@ -308,8 +560,33 @@ export function Labels() {
               })
             }
           >
-            เลือกทั้งหมดที่แสดง
+            เลือกทั้งหมดที่แสดง ({query.data?.rows.length ?? 0})
           </button>
+          {totalMatched > (query.data?.rows.length ?? 0) && (
+            <button
+              type="button"
+              disabled={selectingAll || totalMatched === 0}
+              onClick={() => void selectAllMatching()}
+            >
+              {selectingAll
+                ? 'กำลังโหลด…'
+                : `เลือกทั้งหมดที่ตรงตัวกรอง (${Math.min(totalMatched, MAX_QR_BULK_SELECT).toLocaleString('th-TH')})`}
+            </button>
+          )}
+          {(siteFilter || deptFilter || categoryFilter || search) && (
+            <button
+              type="button"
+              onClick={() => {
+                setSiteFilter('');
+                setDeptFilter('');
+                setCategoryFilter('');
+                setSearch('');
+                setDebouncedSearch('');
+              }}
+            >
+              ล้างตัวกรอง
+            </button>
+          )}
           <button type="button" disabled={selectedList.length === 0} onClick={() => setSelectedMap({})}>
             ยกเลิกการเลือกทั้งหมด
           </button>
@@ -319,25 +596,37 @@ export function Labels() {
         ) : query.isError ? (
           <ErrorState retry={() => void query.refetch()} />
         ) : !query.data?.rows.length ? (
-          <EmptyState text="ไม่พบทรัพย์สินที่ตรงกับคำค้นหา" />
+          <EmptyState text="ไม่พบทรัพย์สินที่ตรงกับเงื่อนไขการกรอง" />
         ) : (
-          query.data.rows.map((r) => (
-            <label className="check-row" key={r.id}>
-              <input
-                type="checkbox"
-                checked={Boolean(selectedMap[r.id])}
-                onChange={() =>
-                  setSelectedMap((prev) => {
-                    const next = { ...prev };
-                    if (next[r.id]) delete next[r.id];
-                    else next[r.id] = r;
-                    return next;
-                  })
-                }
-              />
-              {r.code} · {r.name}
-            </label>
-          ))
+          query.data.rows.map((r) => {
+            const siteName = r.site_id ? refLists.data?.siteMap[String(r.site_id)] : '';
+            const deptName = r.department_id ? refLists.data?.deptMap[String(r.department_id)] : '';
+            const meta = [siteName, deptName].filter(Boolean).join(' / ');
+            return (
+              <label className="check-row" key={r.id}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(selectedMap[r.id])}
+                  onChange={() =>
+                    setSelectedMap((prev) => {
+                      const next = { ...prev };
+                      if (next[r.id]) delete next[r.id];
+                      else next[r.id] = r;
+                      return next;
+                    })
+                  }
+                />
+                <span>
+                  <strong>{String(r.code ?? '—')}</strong> · {String(r.name ?? '—')}
+                  {meta && (
+                    <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                      ({meta})
+                    </span>
+                  )}
+                </span>
+              </label>
+            );
+          })
         )}
       </section>
       <div className={'label-grid label-grid-' + labelSize}>

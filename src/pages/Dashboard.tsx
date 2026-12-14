@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { addDays, format } from 'date-fns';
@@ -5,6 +6,7 @@ import {
   ArrowRight,
   ArrowUpRight,
   Boxes,
+  Building2,
   CheckCircle2,
   UserCheck,
   Wrench,
@@ -31,7 +33,7 @@ import {
   CartesianGrid,
 } from 'recharts';
 import { PageHeader, MetricCard, StatusBadge, LoadingSkeleton, ErrorState } from '../components/ui';
-import { list, localToday, rpc } from '../services/data';
+import { all, list, localToday, rpc } from '../services/data';
 import { loadLocal } from '../services/local-store';
 import { isDemo } from '../lib/supabase';
 import { useAuth } from '../app/auth';
@@ -39,6 +41,7 @@ import { can } from '../lib/permissions';
 import Analytics from '../components/Analytics';
 import type { Row } from '../types/domain';
 import { formatDate, t } from '../lib/locale';
+import { money } from '../lib/theme';
 
 const statusColorMap: Record<string, string> = {
   active: 'var(--status-active)',
@@ -123,6 +126,7 @@ type Summary = {
   requests: Row[];
   upcoming: Row[];
   kpi: { mttr: number | null; downtime: number; cost: number };
+  totalPurchaseValue?: number;
 };
 
 function settingInt(settings: Row[], name: string, fallback: number): number {
@@ -130,111 +134,216 @@ function settingInt(settings: Row[], name: string, fallback: number): number {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-export default function Dashboard() {
-  const { grants } = useAuth();
-  const query = useQuery({
-    queryKey: ['dashboard'],
-    queryFn: async (): Promise<Summary> => {
-      if (!isDemo) return (await rpc('dashboard_summary')) as Summary;
-      const tables = (await loadLocal()).tables;
-      const assets = tables.assets ?? [];
-      const requests = tables.maintenance_requests ?? [];
-      const workOrders = tables.work_orders ?? [];
-      const pmPlans = tables.pm_plans ?? [];
-      const spareParts = tables.spare_parts ?? [];
-      const licenses = tables.software_licenses ?? [];
-      const warranties = tables.warranties ?? [];
-      const cats = tables.asset_categories ?? [];
-      const settings = tables.system_settings ?? [];
+function buildSummaryFromRows(input: {
+  assets: Row[];
+  requests: Row[];
+  workOrders: Row[];
+  pmPlans: Row[];
+  spareParts: Row[];
+  licenses: Row[];
+  warranties: Row[];
+  cats: Row[];
+  settings: Row[];
+  siteScoped: boolean;
+}): Summary {
+  const {
+    assets,
+    requests,
+    workOrders,
+    pmPlans,
+    spareParts,
+    licenses,
+    warranties,
+    cats,
+    settings,
+    siteScoped,
+  } = input;
 
-      const warrantyDays = settingInt(settings, 'warranty_warning_days', 30);
-      const licenseDays = settingInt(settings, 'license_warning_days', 30);
-      const today = localToday();
-      const warrantySoon = format(addDays(new Date(), warrantyDays), 'yyyy-MM-dd');
-      const licenseSoon = format(addDays(new Date(), licenseDays), 'yyyy-MM-dd');
+  const warrantyDays = settingInt(settings, 'warranty_warning_days', 30);
+  const licenseDays = settingInt(settings, 'license_warning_days', 30);
+  const today = localToday();
+  const warrantySoon = format(addDays(new Date(), warrantyDays), 'yyyy-MM-dd');
+  const licenseSoon = format(addDays(new Date(), licenseDays), 'yyyy-MM-dd');
 
-      const countStatus = (key: string) => assets.filter((r) => r.status === key).length;
-      const closed = workOrders.filter(
+  const countStatus = (key: string) => assets.filter((r) => r.status === key).length;
+  const closed = workOrders.filter(
+    (r) =>
+      ['Completed', 'Verified', 'Closed'].includes(String(r.status)) &&
+      r.started_at &&
+      r.finished_at,
+  );
+  const expiringPrimary = assets.filter(
+    (r) =>
+      r.warranty_end &&
+      String(r.warranty_end) >= today &&
+      String(r.warranty_end) <= warrantySoon,
+  ).length;
+  const expiringExtended = warranties.filter(
+    (w) => w.end_date && String(w.end_date) >= today && String(w.end_date) <= warrantySoon,
+  ).length;
+
+  const categoryCounts = cats
+    .map((c) => ({
+      name: String(c.name),
+      value: assets.filter((r) => r.category_id === c.id).length,
+    }))
+    .filter((c) => !siteScoped || c.value > 0);
+  const uncategorized = assets.filter((r) => !r.category_id).length;
+  if (siteScoped && uncategorized > 0) {
+    categoryCounts.push({ name: 'ยังไม่ระบุหมวดหมู่', value: uncategorized });
+  }
+
+  return {
+    metrics: {
+      'Total Assets': assets.length,
+      'Active Assets': countStatus('active'),
+      'Assigned Assets': countStatus('assigned'),
+      'Under Maintenance': countStatus('under maintenance'),
+      'Open Requests': requests.filter(
+        (r) => !['Closed', 'Cancelled', 'Resolved'].includes(String(r.status)),
+      ).length,
+      'Open Work Orders': workOrders.filter(
+        (r) => !['Closed', 'Cancelled', 'Completed', 'Verified'].includes(String(r.status)),
+      ).length,
+      'Overdue PM': pmPlans.filter((r) => r.active && String(r.next_maintenance) < today).length,
+      'Low Stock': spareParts.filter((r) => Number(r.quantity) <= Number(r.minimum_quantity))
+        .length,
+      'Warranty Expiring': expiringPrimary + expiringExtended,
+      'License Expiring': licenses.filter(
         (r) =>
-          ['Completed', 'Verified', 'Closed'].includes(String(r.status)) &&
-          r.started_at &&
-          r.finished_at,
-      );
-      const expiringPrimary = assets.filter(
-        (r) =>
-          r.warranty_end &&
-          String(r.warranty_end) >= today &&
-          String(r.warranty_end) <= warrantySoon,
-      ).length;
-      const expiringExtended = warranties.filter(
-        (w) => w.end_date && String(w.end_date) >= today && String(w.end_date) <= warrantySoon,
-      ).length;
-
-      return {
-        metrics: {
-          'Total Assets': assets.length,
-          'Active Assets': countStatus('active'),
-          'Assigned Assets': countStatus('assigned'),
-          'Under Maintenance': countStatus('under maintenance'),
-          'Open Requests': requests.filter(
-            (r) => !['Closed', 'Cancelled', 'Resolved'].includes(String(r.status)),
-          ).length,
-          'Open Work Orders': workOrders.filter(
-            (r) => !['Closed', 'Cancelled', 'Completed', 'Verified'].includes(String(r.status)),
-          ).length,
-          'Overdue PM': pmPlans.filter((r) => r.active && String(r.next_maintenance) < today)
-            .length,
-          'Low Stock': spareParts.filter(
-            (r) => Number(r.quantity) <= Number(r.minimum_quantity),
-          ).length,
-          'Warranty Expiring': expiringPrimary + expiringExtended,
-          'License Expiring': licenses.filter(
-            (r) =>
-              r.expiration_date &&
-              String(r.expiration_date) >= today &&
-              String(r.expiration_date) <= licenseSoon,
-          ).length,
-        },
-        status: [...new Set(assets.map((r) => String(r.status)))].map((name) => ({
-          name,
-          value: countStatus(name),
-        })),
-        category: cats.map((c) => ({
-          name: String(c.name),
-          value: assets.filter((r) => r.category_id === c.id).length,
-        })),
-        requests: [...requests]
-          .sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')))
-          .slice(0, 5),
-        upcoming: [...pmPlans]
-          .filter((p) => p.active)
-          .sort((a, b) =>
-            String(a.next_maintenance ?? '').localeCompare(String(b.next_maintenance ?? '')),
-          )
-          .slice(0, 5),
-        kpi: {
-          mttr: closed.length
-            ? closed.reduce(
-                (n, r) =>
-                  n +
-                  (new Date(String(r.finished_at)).getTime() -
-                    new Date(String(r.started_at)).getTime()) /
-                    3600000,
-                0,
-              ) / closed.length
-            : null,
-          downtime: workOrders.reduce((n, r) => n + Number(r.downtime_hours ?? 0), 0),
-          cost: workOrders.reduce(
+          r.expiration_date &&
+          String(r.expiration_date) >= today &&
+          String(r.expiration_date) <= licenseSoon,
+      ).length,
+    },
+    status: [...new Set(assets.map((r) => String(r.status)))].map((name) => ({
+      name,
+      value: countStatus(name),
+    })),
+    category: categoryCounts,
+    requests: [...requests]
+      .sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')))
+      .slice(0, 5),
+    upcoming: [...pmPlans]
+      .filter((p) => p.active)
+      .sort((a, b) =>
+        String(a.next_maintenance ?? '').localeCompare(String(b.next_maintenance ?? '')),
+      )
+      .slice(0, 5),
+    kpi: {
+      mttr: closed.length
+        ? closed.reduce(
             (n, r) =>
               n +
-              Number(
-                r.total_cost ??
-                  Number(r.labor_cost ?? 0) + Number(r.repair_cost ?? 0) + Number(r.parts_cost ?? 0),
-              ),
+              (new Date(String(r.finished_at)).getTime() -
+                new Date(String(r.started_at)).getTime()) /
+                3600000,
             0,
+          ) / closed.length
+        : null,
+      downtime: workOrders.reduce((n, r) => n + Number(r.downtime_hours ?? 0), 0),
+      cost: workOrders.reduce(
+        (n, r) =>
+          n +
+          Number(
+            r.total_cost ??
+              Number(r.labor_cost ?? 0) + Number(r.repair_cost ?? 0) + Number(r.parts_cost ?? 0),
           ),
-        },
-      };
+        0,
+      ),
+    },
+    totalPurchaseValue: assets.reduce((sum, a) => sum + (Number(a.purchase_price ?? 0) || 0), 0),
+  };
+}
+
+export default function Dashboard() {
+  const { grants } = useAuth();
+  const [selectedSiteId, setSelectedSiteId] = useState('');
+
+  const sitesQuery = useQuery({
+    queryKey: ['dashboard-sites'],
+    staleTime: 60_000,
+    queryFn: () => all('sites').catch(() => [] as Row[]),
+  });
+
+  const query = useQuery({
+    queryKey: ['dashboard', selectedSiteId],
+    queryFn: async (): Promise<Summary> => {
+      if (!isDemo && !selectedSiteId) return (await rpc('dashboard_summary')) as Summary;
+
+      if (isDemo) {
+        const tables = (await loadLocal()).tables;
+        const allAssets = tables.assets ?? [];
+        const allDepts = tables.departments ?? [];
+        const assets = selectedSiteId
+          ? allAssets.filter((a) => String(a.site_id ?? '') === selectedSiteId)
+          : allAssets;
+        const assetIds = new Set(assets.map((a) => a.id));
+        const deptIds = new Set(
+          allDepts.filter((d) => String(d.site_id ?? '') === selectedSiteId).map((d) => d.id),
+        );
+        const requests = selectedSiteId
+          ? (tables.maintenance_requests ?? []).filter(
+              (r) =>
+                assetIds.has(String(r.asset_id ?? '')) ||
+                deptIds.has(String(r.department_id ?? '')),
+            )
+          : (tables.maintenance_requests ?? []);
+        const workOrders = selectedSiteId
+          ? (tables.work_orders ?? []).filter((w) => assetIds.has(String(w.asset_id ?? '')))
+          : (tables.work_orders ?? []);
+        const pmPlans = selectedSiteId
+          ? (tables.pm_plans ?? []).filter((p) => assetIds.has(String(p.asset_id ?? '')))
+          : (tables.pm_plans ?? []);
+        const warranties = selectedSiteId
+          ? (tables.warranties ?? []).filter((w) => assetIds.has(String(w.asset_id ?? '')))
+          : (tables.warranties ?? []);
+
+        return buildSummaryFromRows({
+          assets,
+          requests,
+          workOrders,
+          pmPlans,
+          spareParts: tables.spare_parts ?? [],
+          licenses: tables.software_licenses ?? [],
+          warranties,
+          cats: tables.asset_categories ?? [],
+          settings: tables.system_settings ?? [],
+          siteScoped: Boolean(selectedSiteId),
+        });
+      }
+
+      // Live Supabase site-scoped summary
+      const [assets, depts, requestsAll, workOrdersAll, pmPlansAll, warrantiesAll, spareParts, licenses, cats, settings] =
+        await Promise.all([
+          all('assets', { filters: { site_id: selectedSiteId } }),
+          all('departments', { filters: { site_id: selectedSiteId } }).catch(() => [] as Row[]),
+          all('maintenance_requests').catch(() => [] as Row[]),
+          all('work_orders').catch(() => [] as Row[]),
+          all('pm_plans').catch(() => [] as Row[]),
+          all('warranties').catch(() => [] as Row[]),
+          all('spare_parts').catch(() => [] as Row[]),
+          all('software_licenses').catch(() => [] as Row[]),
+          all('asset_categories').catch(() => [] as Row[]),
+          all('system_settings').catch(() => [] as Row[]),
+        ]);
+      const assetIds = new Set(assets.map((a) => a.id));
+      const deptIds = new Set(depts.map((d) => d.id));
+      return buildSummaryFromRows({
+        assets,
+        requests: requestsAll.filter(
+          (r) =>
+            assetIds.has(String(r.asset_id ?? '')) || deptIds.has(String(r.department_id ?? '')),
+        ),
+        workOrders: workOrdersAll.filter((w) => assetIds.has(String(w.asset_id ?? ''))),
+        pmPlans: pmPlansAll.filter((p) => assetIds.has(String(p.asset_id ?? ''))),
+        warranties: warrantiesAll.filter((w) => assetIds.has(String(w.asset_id ?? ''))),
+        spareParts,
+        licenses,
+        cats,
+        settings,
+        siteScoped: true,
+      });
     },
   });
 
@@ -260,6 +369,14 @@ export default function Dashboard() {
   const data = query.data;
   const today = localToday();
   const totalAssets = Number(data.metrics['Total Assets'] ?? 0);
+  const selectedSiteName = selectedSiteId
+    ? String(sitesQuery.data?.find((s) => s.id === selectedSiteId)?.name ?? '')
+    : '';
+  const assetLinkWithSite = (basePath?: string) => {
+    if (!basePath || !selectedSiteId || !basePath.startsWith('/assets')) return basePath;
+    const sep = basePath.includes('?') ? '&' : '?';
+    return `${basePath}${sep}site_id=${encodeURIComponent(selectedSiteId)}`;
+  };
   const pctOfTotal = (val: number) =>
     totalAssets > 0 ? `${Math.round((val / totalAssets) * 100)}% ของทรัพย์สินทั้งหมด` : 'ยังไม่มีข้อมูล';
 
@@ -267,9 +384,38 @@ export default function Dashboard() {
     <>
       <PageHeader
         title="ภาพรวมการดำเนินงาน"
-        description="ภาพรวมทรัพย์สินและงานซ่อมบำรุงในหน้าเดียว"
+        description={
+          selectedSiteName
+            ? `กำลังแสดงภาพรวมเฉพาะสาขา: ${selectedSiteName}`
+            : 'ภาพรวมทรัพย์สินและงานซ่อมบำรุงทั้งองค์กรในหน้าเดียว'
+        }
         breadcrumbs={[{ label: 'แดชบอร์ดภาพรวม' }]}
       >
+        {(sitesQuery.data?.length ?? 0) > 0 && (
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              margin: 0,
+            }}
+          >
+            <Building2 size={15} className="muted" aria-hidden="true" />
+            <select
+              aria-label="กรองภาพรวมตามสาขา"
+              style={{ width: 195, marginTop: 0 }}
+              value={selectedSiteId}
+              onChange={(e) => setSelectedSiteId(e.target.value)}
+            >
+              <option value="">ทุกสาขา (ภาพรวมองค์กร)</option>
+              {sitesQuery.data?.map((site) => (
+                <option key={site.id} value={site.id}>
+                  {String(site.name)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         {can(grants, 'assets', 'view') && (
           <Link className="button" to="/monitor">
             <Monitor size={16} />
@@ -305,7 +451,7 @@ export default function Dashboard() {
       )}
       <div className="overview-note">
         <span className="live-dot" />
-        ข้อมูลภาพรวม ณ วันที่{' '}
+        ข้อมูลภาพรวม{selectedSiteName ? ` · สาขา ${selectedSiteName}` : ''} ณ วันที่{' '}
         <span>
           {new Date().toLocaleDateString('th-TH', {
             day: 'numeric',
@@ -313,6 +459,9 @@ export default function Dashboard() {
             year: 'numeric',
           })}
         </span>
+        {selectedSiteId && data.totalPurchaseValue != null && data.totalPurchaseValue > 0 && (
+          <span> · มูลค่าทุนทรัพย์สินสาขานี้ {money(data.totalPurchaseValue)}</span>
+        )}
       </div>
       {/* Tier 1: Primary Asset Overview (Architectural Neutral Cards + Proportion Bars) */}
       <div className="metrics metrics-hero">
@@ -346,7 +495,7 @@ export default function Dashboard() {
               value={value}
               tone={tone}
               progress={progress}
-              to={meta?.to}
+              to={assetLinkWithSite(meta?.to)}
               icon={metricIconFor(label)}
               hint={hint}
             />
@@ -424,7 +573,7 @@ export default function Dashboard() {
         <section className="panel padded">
           <div className="section-heading">
             <h2>สถานะทรัพย์สิน</h2>
-            <Link to="/assets" aria-label="ดูรายการทรัพย์สินทั้งหมด">
+            <Link to={assetLinkWithSite('/assets') ?? '/assets'} aria-label="ดูรายการทรัพย์สินทั้งหมด">
               <ArrowUpRight size={16} />
             </Link>
           </div>
@@ -465,7 +614,7 @@ export default function Dashboard() {
                   <Link
                     className="legend legend-link"
                     key={s.name}
-                    to={'/assets?status=' + encodeURIComponent(s.name)}
+                    to={assetLinkWithSite('/assets?status=' + encodeURIComponent(s.name)) ?? '/assets'}
                   >
                     <i
                       style={{

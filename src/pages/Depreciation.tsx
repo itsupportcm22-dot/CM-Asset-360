@@ -6,6 +6,7 @@ import {
   Download,
   Pencil,
   Plus,
+  Printer,
   Sparkles,
   Trash2,
   TrendingDown,
@@ -28,6 +29,7 @@ import {
   PageHeader,
 } from '../components/ui';
 import { RecordForm } from '../components/RecordForm';
+import { PrintDepreciationModal } from '../components/PrintDocuments';
 import type { Row, Value } from '../types/domain';
 
 export default function Depreciation() {
@@ -37,7 +39,11 @@ export default function Depreciation() {
 
   const [asOfDate, setAsOfDate] = useState(localToday());
   const [search, setSearch] = useState('');
+  const [siteFilter, setSiteFilter] = useState('');
   const [deptFilter, setDeptFilter] = useState('');
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(50);
+  const [printOpen, setPrintOpen] = useState(false);
   const [editing, setEditing] = useState<Row | 'new' | null>(null);
   const [deleting, setDeleting] = useState<Row | null>(null);
   const [autoConfirmOpen, setAutoConfirmOpen] = useState(false);
@@ -53,17 +59,23 @@ export default function Depreciation() {
     queryKey: ['depreciation-dashboard'],
     enabled: canView,
     queryFn: async () => {
-      const [records, assets, departments] = await Promise.all([
+      const [records, assets, sites, departments] = await Promise.all([
         all('depreciation_records'),
         all('assets').catch(() => [] as Row[]),
+        all('sites').catch(() => [] as Row[]),
         all('departments').catch(() => [] as Row[]),
       ]);
       return {
         records,
         assets,
-        assetMap: Object.fromEntries(assets.map((a) => [a.id, a])),
-        deptMap: Object.fromEntries(departments.map((d) => [d.id, String(d.name)])),
+        sites,
         departments,
+        assetMap: Object.fromEntries(assets.map((a) => [a.id, a])),
+        siteMap: Object.fromEntries(sites.map((s) => [s.id, String(s.name)])),
+        deptMap: Object.fromEntries(departments.map((d) => [d.id, String(d.name)])),
+        deptSiteMap: Object.fromEntries(
+          departments.map((d) => [d.id, d.site_id ? String(d.site_id) : '']),
+        ),
       };
     },
   });
@@ -80,6 +92,12 @@ export default function Depreciation() {
       const asset = data.assetMap[String(rec.asset_id)];
       const deptId = asset?.department_id ? String(asset.department_id) : '';
       const deptName = deptId ? (data.deptMap[deptId] ?? '') : '';
+      const siteId = asset?.site_id
+        ? String(asset.site_id)
+        : deptId
+          ? (data.deptSiteMap[deptId] ?? '')
+          : '';
+      const siteName = siteId ? (data.siteMap[siteId] ?? '') : '';
       const calc = depreciation(rec, asOfObj);
       const cost = Math.max(0, Number(rec.acquisition_cost ?? 0) || 0);
       const salvage = Math.min(cost, Math.max(0, Number(rec.salvage_value ?? 0) || 0));
@@ -89,6 +107,8 @@ export default function Depreciation() {
       return {
         rec,
         asset,
+        siteId,
+        siteName,
         deptId,
         deptName,
         cost,
@@ -100,16 +120,44 @@ export default function Depreciation() {
     });
   }, [query.data, asOfObj]);
 
+  const visibleDepartments = useMemo(() => {
+    const allDepts = query.data?.departments ?? [];
+    if (!siteFilter) return allDepts;
+    return allDepts.filter((d) => String(d.site_id ?? '') === siteFilter);
+  }, [query.data?.departments, siteFilter]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return enriched.filter(({ rec, asset, deptId, deptName }) => {
+    return enriched.filter(({ rec, asset, siteId, siteName, deptId, deptName }) => {
+      if (siteFilter && siteId !== siteFilter) return false;
       if (deptFilter && deptId !== deptFilter) return false;
       if (!q) return true;
-      return [asset?.code, asset?.name, deptName, rec.start_date].some(
+      return [asset?.code, asset?.name, siteName, deptName, rec.start_date].some(
         (v) => v && String(v).toLowerCase().includes(q),
       );
     });
-  }, [enriched, deptFilter, search]);
+  }, [enriched, siteFilter, deptFilter, search]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(page, totalPages - 1);
+  const pageItems = useMemo(
+    () => filtered.slice(safePage * pageSize, (safePage + 1) * pageSize),
+    [filtered, safePage, pageSize],
+  );
+
+  const filterSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (siteFilter && query.data?.siteMap[siteFilter]) {
+      parts.push(`สาขา: ${query.data.siteMap[siteFilter]}`);
+    }
+    if (deptFilter && query.data?.deptMap[deptFilter]) {
+      parts.push(`แผนก: ${query.data.deptMap[deptFilter]}`);
+    }
+    if (search.trim()) {
+      parts.push(`คำค้น: "${search.trim()}"`);
+    }
+    return parts;
+  }, [siteFilter, deptFilter, search, query.data]);
 
   const totals = useMemo(() => {
     let cost = 0;
@@ -211,6 +259,7 @@ export default function Depreciation() {
       const rows = filtered.map((item) => ({
         รหัสทรัพย์สิน: item.asset?.code ?? '—',
         ชื่อทรัพย์สิน: item.asset?.name ?? String(item.rec.asset_id),
+        สาขา: item.siteName || '—',
         แผนก: item.deptName || '—',
         วันที่เริ่มคิดค่าเสื่อม: item.rec.start_date ?? '',
         'มูลค่าทุน (บาท)': Math.round(item.cost * 100) / 100,
@@ -225,6 +274,7 @@ export default function Depreciation() {
       rows.push({
         รหัสทรัพย์สิน: 'รวมทั้งสิ้น',
         ชื่อทรัพย์สิน: `${filtered.length} รายการ (ณ วันที่ ${asOfDate})`,
+        สาขา: '',
         แผนก: '',
         วันที่เริ่มคิดค่าเสื่อม: '',
         'มูลค่าทุน (บาท)': Math.round(totals.cost * 100) / 100,
@@ -259,6 +309,12 @@ export default function Depreciation() {
           <button type="button" disabled={busy} onClick={() => setAutoConfirmOpen(true)}>
             <Sparkles size={15} />
             สร้างอัตโนมัติ ({missingAssets.length} ทรัพย์สิน)
+          </button>
+        )}
+        {filtered.length > 0 && (
+          <button type="button" disabled={busy} onClick={() => setPrintOpen(true)}>
+            <Printer size={15} />
+            พิมพ์
           </button>
         )}
         {canExport && filtered.length > 0 && (
@@ -313,24 +369,67 @@ export default function Depreciation() {
               <div className="search-input">
                 <input
                   aria-label="ค้นหารายการค่าเสื่อมราคา"
-                  placeholder="ค้นหารหัสทรัพย์สิน ชื่อทรัพย์สิน แผนก…"
+                  placeholder="ค้นหารหัสทรัพย์สิน ชื่อทรัพย์สิน สาขา แผนก…"
                   value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    setPage(0);
+                  }}
                 />
               </div>
+              <select
+                aria-label="กรองตามสาขา"
+                style={{ width: 190 }}
+                value={siteFilter}
+                onChange={(e) => {
+                  const nextSite = e.target.value;
+                  setSiteFilter(nextSite);
+                  if (
+                    nextSite &&
+                    deptFilter &&
+                    query.data?.deptSiteMap[deptFilter] !== nextSite
+                  ) {
+                    setDeptFilter('');
+                  }
+                  setPage(0);
+                }}
+              >
+                <option value="">ทุกสาขา</option>
+                {query.data?.sites.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {String(s.name)}
+                  </option>
+                ))}
+              </select>
               <select
                 aria-label="กรองตามแผนก"
                 style={{ width: 200 }}
                 value={deptFilter}
-                onChange={(e) => setDeptFilter(e.target.value)}
+                onChange={(e) => {
+                  setDeptFilter(e.target.value);
+                  setPage(0);
+                }}
               >
                 <option value="">ทุกแผนก</option>
-                {query.data?.departments.map((d) => (
+                {visibleDepartments.map((d) => (
                   <option key={d.id} value={d.id}>
                     {String(d.name)}
                   </option>
                 ))}
               </select>
+              {(siteFilter || deptFilter || search) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSiteFilter('');
+                    setDeptFilter('');
+                    setSearch('');
+                    setPage(0);
+                  }}
+                >
+                  ล้างตัวกรอง
+                </button>
+              )}
               <label
                 style={{
                   display: 'inline-flex',
@@ -360,7 +459,7 @@ export default function Depreciation() {
                   <thead>
                     <tr>
                       <th>ทรัพย์สิน</th>
-                      <th>แผนก</th>
+                      <th>สาขา / แผนก</th>
                       <th>เริ่มคิดค่าเสื่อม</th>
                       <th>มูลค่าทุน</th>
                       <th>ค่าเสื่อม / ปี</th>
@@ -371,7 +470,7 @@ export default function Depreciation() {
                     </tr>
                   </thead>
                   <tbody>
-                    {filtered.map((item) => (
+                    {pageItems.map((item) => (
                       <tr key={item.rec.id}>
                         <td>
                           <Link className="record-link" to={'/depreciation/' + item.rec.id}>
@@ -382,7 +481,18 @@ export default function Depreciation() {
                             {item.calc.remaining.toFixed(1)} ปี
                           </div>
                         </td>
-                        <td>{item.deptName || '—'}</td>
+                        <td>
+                          {item.siteName || item.deptName ? (
+                            <>
+                              <div>{item.deptName || '—'}</div>
+                              {item.siteName && (
+                                <small className="muted">{item.siteName}</small>
+                              )}
+                            </>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
                         <td>{formatDate(item.rec.start_date)}</td>
                         <td>{money(item.cost)}</td>
                         <td>{money(item.calc.annual)}</td>
@@ -426,8 +536,70 @@ export default function Depreciation() {
                 </table>
               </div>
             )}
+            {filtered.length > 0 && (
+              <footer className="pagination">
+                <span>
+                  หน้า {safePage + 1} จาก {totalPages} · แสดง{' '}
+                  {(safePage * pageSize + 1).toLocaleString('th-TH')}–
+                  {Math.min((safePage + 1) * pageSize, filtered.length).toLocaleString('th-TH')} จาก{' '}
+                  {filtered.length.toLocaleString('th-TH')} รายการ
+                </span>
+                <div className="actions">
+                  <select
+                    aria-label="จำนวนรายการต่อหน้า"
+                    className="page-size-select"
+                    value={pageSize}
+                    onChange={(e) => {
+                      setPageSize(Number(e.target.value));
+                      setPage(0);
+                    }}
+                  >
+                    <option value={50}>50 / หน้า</option>
+                    <option value={100}>100 / หน้า</option>
+                    <option value={200}>200 / หน้า</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={safePage === 0}
+                    onClick={() => setPage(Math.max(0, safePage - 1))}
+                  >
+                    ก่อนหน้า
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safePage + 1 >= totalPages}
+                    onClick={() => setPage(Math.min(totalPages - 1, safePage + 1))}
+                  >
+                    ถัดไป
+                  </button>
+                </div>
+              </footer>
+            )}
           </section>
         </>
+      )}
+
+      {printOpen && (
+        <PrintDepreciationModal
+          asOfDate={asOfDate}
+          filterSummary={filterSummary}
+          totals={totals}
+          items={filtered.map((item) => ({
+            id: item.rec.id,
+            assetCode: String(item.asset?.code ?? '—'),
+            assetName: String(item.asset?.name ?? item.rec.asset_id),
+            siteName: item.siteName,
+            deptName: item.deptName,
+            startDate: String(item.rec.start_date ?? ''),
+            usefulLife: Number(item.rec.useful_life ?? 0),
+            cost: item.cost,
+            annual: item.calc.annual,
+            accumulated: item.calc.accumulated,
+            book: item.calc.book,
+            remaining: item.calc.remaining,
+          }))}
+          onClose={() => setPrintOpen(false)}
+        />
       )}
 
       {editing && (

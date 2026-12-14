@@ -1,0 +1,57 @@
+name: Weekly Database Backup Snapshot
+
+on:
+  schedule:
+    # Runs every Sunday at 02:00 Asia/Bangkok (Saturday 19:00 UTC)
+    - cron: '0 19 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check SUPABASE_DB_URL secret
+        id: check
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          if [ -z "$SUPABASE_DB_URL" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "### Database Backup Skipped" >> "$GITHUB_STEP_SUMMARY"
+            echo "Set repository secret \`SUPABASE_DB_URL\` (Supabase Settings -> Database -> Session Pooler URI) to enable automated weekly SQL snapshots." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install PostgreSQL 17 client
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client
+
+      - name: Run pg_dump for public schema
+        if: steps.check.outputs.configured == 'true'
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          mkdir -p backup
+          STAMP=$(date -u +"%Y%m%d-%H%M%S")
+          OUT="backup/cm-asset-360-public-${STAMP}.sql.gz"
+          pg_dump --schema=public --no-owner --no-privileges --format=plain "$SUPABASE_DB_URL" | gzip -9 > "$OUT"
+          test -s "$OUT"
+          SIZE=$(du -h "$OUT" | cut -f1)
+          echo "### Database Backup Created" >> "$GITHUB_STEP_SUMMARY"
+          echo "- File: \`${OUT}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Size: \`${SIZE}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload backup artifact (90 days retention)
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cm-asset-360-db-backup-${{ github.run_number }}
+          path: backup/*.sql.gz
+          retention-days: 90
+          if-no-files-found: error

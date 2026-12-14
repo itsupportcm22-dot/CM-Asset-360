@@ -136,6 +136,9 @@ export default function LanDiscovery() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [inspecting, setInspecting] = useState<DiscoveredDevice | null>(null);
   const [syncSoftware, setSyncSoftware] = useState(true);
+  const [targetCategoryId, setTargetCategoryId] = useState('');
+  const [targetSiteId, setTargetSiteId] = useState('');
+  const [targetDeptId, setTargetDeptId] = useState('');
   const [scanSummary, setScanSummary] = useState('');
   const [agentToken, setAgentToken] = useState('');
   const [showAgentToken, setShowAgentToken] = useState(false);
@@ -162,20 +165,30 @@ export default function LanDiscovery() {
     queryKey: ['lan-discovery-data'],
     enabled: canView,
     queryFn: async () => {
-      const [discovered, assets, categories, brands] = await Promise.all([
+      const [discovered, assets, categories, brands, sites, departments] = await Promise.all([
         all('discovered_devices').catch(() => [] as Row[]),
         all('assets'),
         all('asset_categories').catch(() => [] as Row[]),
         all('brands').catch(() => [] as Row[]),
+        all('sites').catch(() => [] as Row[]),
+        all('departments').catch(() => [] as Row[]),
       ]);
       return {
         devices: discovered.map(rowToDiscovered),
         assets,
         categories,
         brands,
+        sites,
+        departments,
       };
     },
   });
+
+  const targetDepartments = useMemo(() => {
+    const depts = dataQuery.data?.departments ?? [];
+    if (!targetSiteId) return depts;
+    return depts.filter((d) => String(d.site_id ?? '') === targetSiteId);
+  }, [dataQuery.data?.departments, targetSiteId]);
 
   // Persist a batch of discovered/agent devices into `discovered_devices` (deduplicated by fingerprint).
   async function saveDiscoveredBatch(incoming: DiscoveredDevice[]) {
@@ -460,11 +473,25 @@ export default function LanDiscovery() {
         device.mac_address ||
         'อุปกรณ์เครือข่าย';
 
+      const sites = dataQuery.data?.sites ?? [];
+      const departments = dataQuery.data?.departments ?? [];
+      const selectedDept = targetDeptId
+        ? departments.find((d) => d.id === targetDeptId)
+        : undefined;
+      const resolvedSiteId =
+        targetSiteId || (selectedDept?.site_id ? String(selectedDept.site_id) : '');
+      const resolvedSite = resolvedSiteId
+        ? sites.find((s) => s.id === resolvedSiteId)
+        : undefined;
+
       const created = await save('assets', {
         name: displayName,
         status: 'active',
-        category_id: matchedCat?.id ?? null,
+        category_id: targetCategoryId || matchedCat?.id || null,
         brand_id: matchedBrand?.id ?? null,
+        company_id: resolvedSite?.company_id ? String(resolvedSite.company_id) : null,
+        site_id: resolvedSiteId || null,
+        department_id: targetDeptId || null,
         description:
           [device.manufacturer, device.model, device.logged_in_user ? `ผู้ใช้ล่าสุด: ${device.logged_in_user}` : '']
             .filter(Boolean)
@@ -1003,6 +1030,87 @@ export default function LanDiscovery() {
                 );
               })}
             </div>
+
+            {canWrite && (
+              <div
+                className="table-toolbar"
+                style={{
+                  flexWrap: 'wrap',
+                  borderBottom: '1px solid var(--border)',
+                  background: 'var(--bg-subtle, rgba(148, 163, 184, 0.06))',
+                  gap: 10,
+                }}
+              >
+                <span className="muted" style={{ fontSize: 12.5, fontWeight: 600 }}>
+                  ปลายทางเมื่อลงทะเบียนเข้าทะเบียนทรัพย์สิน:
+                </span>
+                <select
+                  aria-label="หมวดหมู่ปลายทางเมื่อลงทะเบียน"
+                  style={{ width: 205 }}
+                  value={targetCategoryId}
+                  onChange={(e) => setTargetCategoryId(e.target.value)}
+                >
+                  <option value="">หมวดหมู่: อัตโนมัติตามประเภท</option>
+                  {(dataQuery.data?.categories ?? []).map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {String(c.name)}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="สาขาปลายทางเมื่อลงทะเบียน"
+                  style={{ width: 190 }}
+                  value={targetSiteId}
+                  onChange={(e) => {
+                    const nextSite = e.target.value;
+                    setTargetSiteId(nextSite);
+                    if (nextSite && targetDeptId) {
+                      const dept = dataQuery.data?.departments.find((d) => d.id === targetDeptId);
+                      if (dept && String(dept.site_id ?? '') !== nextSite) setTargetDeptId('');
+                    }
+                  }}
+                >
+                  <option value="">สาขา: ไม่ระบุ</option>
+                  {(dataQuery.data?.sites ?? []).map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {String(s.name)}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="แผนกปลายทางเมื่อลงทะเบียน"
+                  style={{ width: 210 }}
+                  value={targetDeptId}
+                  onChange={(e) => {
+                    const nextDeptId = e.target.value;
+                    setTargetDeptId(nextDeptId);
+                    if (nextDeptId && !targetSiteId) {
+                      const dept = dataQuery.data?.departments.find((d) => d.id === nextDeptId);
+                      if (dept?.site_id) setTargetSiteId(String(dept.site_id));
+                    }
+                  }}
+                >
+                  <option value="">แผนก: ไม่ระบุ</option>
+                  {targetDepartments.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {String(d.name)}
+                    </option>
+                  ))}
+                </select>
+                {(targetCategoryId || targetSiteId || targetDeptId) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTargetCategoryId('');
+                      setTargetSiteId('');
+                      setTargetDeptId('');
+                    }}
+                  >
+                    รีเซ็ตปลายทาง
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="table-toolbar" style={{ flexWrap: 'wrap' }}>
               <div className="search-input">
@@ -1551,6 +1659,70 @@ export default function LanDiscovery() {
                   บันทึกรายการซอฟต์แวร์เหล่านี้เข้าแท็บ "การติดตั้งซอฟต์แวร์" ของทรัพย์สินด้วย
                 </label>
               )}
+            </div>
+          )}
+
+          {canWrite && !inspectingItem.match && (
+            <div style={{ marginTop: 16 }}>
+              <h3 style={{ marginBottom: 8 }}>กำหนดหมวดหมู่ / สาขา / แผนก ก่อนลงทะเบียน</h3>
+              <div className="form-grid">
+                <label>
+                  <span>หมวดหมู่</span>
+                  <select
+                    value={targetCategoryId}
+                    onChange={(e) => setTargetCategoryId(e.target.value)}
+                  >
+                    <option value="">อัตโนมัติตามประเภทอุปกรณ์</option>
+                    {(dataQuery.data?.categories ?? []).map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {String(c.name)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  <span>สาขา</span>
+                  <select
+                    value={targetSiteId}
+                    onChange={(e) => {
+                      const nextSite = e.target.value;
+                      setTargetSiteId(nextSite);
+                      if (nextSite && targetDeptId) {
+                        const dept = dataQuery.data?.departments.find((d) => d.id === targetDeptId);
+                        if (dept && String(dept.site_id ?? '') !== nextSite) setTargetDeptId('');
+                      }
+                    }}
+                  >
+                    <option value="">— ไม่ระบุ —</option>
+                    {(dataQuery.data?.sites ?? []).map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {String(s.name)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  <span>แผนก</span>
+                  <select
+                    value={targetDeptId}
+                    onChange={(e) => {
+                      const nextDeptId = e.target.value;
+                      setTargetDeptId(nextDeptId);
+                      if (nextDeptId && !targetSiteId) {
+                        const dept = dataQuery.data?.departments.find((d) => d.id === nextDeptId);
+                        if (dept?.site_id) setTargetSiteId(String(dept.site_id));
+                      }
+                    }}
+                  >
+                    <option value="">— ไม่ระบุ —</option>
+                    {targetDepartments.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {String(d.name)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
             </div>
           )}
 
