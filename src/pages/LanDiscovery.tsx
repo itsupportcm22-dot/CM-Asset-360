@@ -51,6 +51,7 @@ import { fieldLabel, formatDate, t } from '../lib/locale';
 import { copyText as safeCopyText, parseJsonResponse } from '../lib/clipboard';
 import {
   buildAutoTaskInstallerCmd,
+  buildLinuxAgentSh,
   buildOneShotAgentCmd,
   triggerTextDownload,
 } from '../lib/agent-cmd';
@@ -697,10 +698,10 @@ export default function LanDiscovery() {
   const cloudAdCmd = `powershell.exe -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -FromAD -Endpoint "${cloudEndpoint}" -Token "${tokenPlaceholder}"`;
   const cloudTaskCmd = `schtasks /Create /TN "CM-Asset-360-Agent" /SC HOURLY /MO 1 /RU SYSTEM /RL HIGHEST /F /TR "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\\IT\\collect-windows-asset.ps1 -Endpoint '${cloudEndpoint}' -Token '${tokenPlaceholder}'"`;
 
-  function handleDownloadCmd(mode: 'oneshot' | 'autosync') {
+  function handleDownloadCmd(mode: 'oneshot' | 'autosync' | 'linux') {
     const cleanToken = agentToken.trim();
     if (!cleanToken) {
-      toast.error('กรุณากรอก AGENT_INGEST_TOKEN ก่อนดาวน์โหลดไฟล์ดับเบิลคลิก');
+      toast.error('กรุณากรอก AGENT_INGEST_TOKEN ก่อนดาวน์โหลดไฟล์');
       return;
     }
     if (!supabaseBase) {
@@ -708,6 +709,17 @@ export default function LanDiscovery() {
       return;
     }
     try {
+      if (mode === 'linux') {
+        const content = buildLinuxAgentSh({
+          endpoint: cloudEndpoint,
+          token: cleanToken,
+        });
+        triggerTextDownload('CM-Asset-360-Send-Specs.sh', content);
+        toast.success(
+          'ดาวน์โหลด CM-Asset-360-Send-Specs.sh แล้ว — บน Linux ให้ตั้ง Allow executing (chmod +x) แล้วดับเบิลคลิกหรือรันได้ทันที',
+        );
+        return;
+      }
       const opts = {
         endpoint: cloudEndpoint,
         scriptUrl: scriptPublicUrl,
@@ -1307,12 +1319,12 @@ export default function LanDiscovery() {
 
           <div className="panel padded" style={{ marginBottom: 18 }}>
             <h3 style={{ marginTop: 0, marginBottom: 6 }}>
-              สร้างไฟล์ดับเบิลคลิก (.cmd) สำเร็จรูปสำหรับแจกใช้ในองค์กร
+              สร้างไฟล์ดับเบิลคลิกสำเร็จรูปสำหรับแจกใช้ในองค์กร (Windows &amp; Linux)
             </h3>
             <p className="muted" style={{ marginTop: 0, marginBottom: 12 }}>
-              กรอก <code>AGENT_INGEST_TOKEN</code> แล้วกดดาวน์โหลดเป็นไฟล์ <code>.cmd</code> ไฟล์เดียวจบ
-              นำไปใส่แฟลชไดรฟ์ แชร์ในโฟลเดอร์กลาง หรือส่งให้พนักงานดับเบิลคลิกเพื่อส่งสเปกเต็ม + รายชื่อซอฟต์แวร์เข้าเว็บได้ทันที
-              *(Token ใช้สร้างไฟล์บนเครื่องคุณเท่านั้น ไม่ถูกบันทึกเก็บไว้ในเบราว์เซอร์หรือฐานข้อมูล)*
+              กรอก <code>AGENT_INGEST_TOKEN</code> แล้วกดดาวน์โหลดเป็นไฟล์เดียวจบ
+              นำไปใส่แฟลชไดรฟ์ แชร์ในโฟลเดอร์กลาง หรือส่งให้พนักงานรันเพื่อส่งสเปกเต็ม + รายชื่อซอฟต์แวร์เข้าเว็บได้ทันที
+              (Token ใช้สร้างไฟล์บนเครื่องคุณเท่านั้น ไม่ถูกบันทึกเก็บไว้ในเบราว์เซอร์หรือฐานข้อมูล)
             </p>
             <div
               style={{
@@ -1349,17 +1361,27 @@ export default function LanDiscovery() {
                   onClick={() => handleDownloadCmd('oneshot')}
                 >
                   <Download size={15} />
-                  ดาวน์โหลดไฟล์ดับเบิลคลิกส่งสเปก (.cmd)
+                  Windows ส่งสเปก (.cmd)
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => handleDownloadCmd('linux')}
+                >
+                  <Terminal size={15} />
+                  Linux / Ubuntu ส่งสเปก (.sh)
                 </button>
                 <button type="button" onClick={() => handleDownloadCmd('autosync')}>
                   <Download size={15} />
-                  ตัวติดตั้งส่งอัตโนมัติทุก 1 ชม. (.cmd)
+                  Windows ส่งอัตโนมัติทุก 1 ชม. (.cmd)
                 </button>
               </div>
             </div>
             <small className="muted" style={{ display: 'block', marginTop: 8 }}>
-              • <strong>ไฟล์ดับเบิลคลิกส่งสเปก</strong>: ดับเบิลคลิกได้ทันทีไม่ต้องใช้สิทธิ์ Admin และไม่ต้องก็อปไฟล์ <code>.ps1</code> ตามไป ·{' '}
-              <strong>ตัวติดตั้งส่งอัตโนมัติทุก 1 ชม.</strong>: คลิกขวาเลือก Run as administrator ครั้งเดียวเพื่อส่งสเปกและอัปเดตสถานะออนไลน์หน้า Monitor อัตโนมัติ
+              • <strong>Windows (.cmd)</strong>: ดับเบิลคลิกได้ทันทีไม่ต้องใช้สิทธิ์ Admin และไม่ต้องก็อปไฟล์ <code>.ps1</code> ตามไป ·{' '}
+              <strong>Linux / Ubuntu (.sh)</strong>: รองรับ Ubuntu/Debian/RHEL/Fedora คลิกขวา Properties → Allow executing (หรือรัน{' '}
+              <code>chmod +x CM-Asset-360-Send-Specs.sh &amp;&amp; ./CM-Asset-360-Send-Specs.sh</code>) ·{' '}
+              <strong>ส่งอัตโนมัติทุก 1 ชม.</strong>: คลิกขวา Run as administrator ครั้งเดียว
             </small>
           </div>
 

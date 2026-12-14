@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildAutoTaskInstallerCmd,
+  buildLinuxAgentSh,
   buildOneShotAgentCmd,
   utf8ToBase64,
 } from '../src/lib/agent-cmd';
@@ -34,8 +35,21 @@ describe('agent-cmd double-click .cmd builders', () => {
     expect(psLine.match(/"/g)?.length).toBe(2);
   });
 
+  it('builds a Linux .sh collector with strict LF line endings, Base64 token, and no bogus Bearer header', () => {
+    const sh = buildLinuxAgentSh({ endpoint: baseOpts.endpoint, token: baseOpts.token });
+    expect(sh.startsWith('#!/usr/bin/env bash\n')).toBe(true);
+    expect(sh).not.toContain('\r\n');
+    expect(sh).toContain(baseOpts.endpoint);
+    expect(sh).toContain(utf8ToBase64(baseOpts.token));
+    expect(sh).not.toContain('cmfsupport@2026!&%$#');
+    expect(sh).not.toContain('Authorization: Bearer');
+    expect(sh).toContain('x-agent-token: $TOKEN');
+    expect(sh).toContain('"open_ports"');
+  });
+
   it('rejects empty tokens or invalid endpoints', () => {
     expect(() => buildOneShotAgentCmd({ ...baseOpts, token: '   ' })).toThrow();
     expect(() => buildOneShotAgentCmd({ ...baseOpts, endpoint: 'not-a-url' })).toThrow();
+    expect(() => buildLinuxAgentSh({ endpoint: baseOpts.endpoint, token: '' })).toThrow();
   });
 });
