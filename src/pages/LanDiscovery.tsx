@@ -49,6 +49,11 @@ import {
 import { byKey } from '../lib/modules';
 import { fieldLabel, formatDate, t } from '../lib/locale';
 import { copyText as safeCopyText, parseJsonResponse } from '../lib/clipboard';
+import {
+  buildAutoTaskInstallerCmd,
+  buildOneShotAgentCmd,
+  triggerTextDownload,
+} from '../lib/agent-cmd';
 import type { Row } from '../types/domain';
 
 type LocalSubnet = {
@@ -132,6 +137,7 @@ export default function LanDiscovery() {
   const [syncSoftware, setSyncSoftware] = useState(true);
   const [scanSummary, setScanSummary] = useState('');
   const [agentToken, setAgentToken] = useState('');
+  const [showAgentToken, setShowAgentToken] = useState(false);
 
   const canView = can(grants, 'assets', 'view');
   const canWrite = can(grants, 'assets', 'create') || can(grants, 'assets', 'update');
@@ -683,11 +689,45 @@ export default function LanDiscovery() {
   const scriptDownloadHref = ifaceQuery.data
     ? '/api/lan/agent-script'
     : '/collect-windows-asset.ps1';
+  const scriptPublicUrl = `${window.location.origin}/collect-windows-asset.ps1`;
   const tokenPlaceholder = agentToken.trim() || 'YOUR_AGENT_INGEST_TOKEN';
+  const cloudOneLineCmd = `$f="$env:TEMP\\cm-agent.ps1"; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; iwr "${scriptPublicUrl}" -OutFile $f -UseBasicParsing; powershell -ExecutionPolicy Bypass -File $f -Endpoint "${cloudEndpoint}" -Token "${tokenPlaceholder}"; rm $f -Force`;
   const cloudSingleCmd = `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -Endpoint "${cloudEndpoint}" -Token "${tokenPlaceholder}"`;
   const cloudGpoCmd = `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "\\\\SERVER\\netlogon\\collect-windows-asset.ps1" -Endpoint "${cloudEndpoint}" -Token "${tokenPlaceholder}"`;
   const cloudAdCmd = `powershell.exe -ExecutionPolicy Bypass -File ".\\collect-windows-asset.ps1" -FromAD -Endpoint "${cloudEndpoint}" -Token "${tokenPlaceholder}"`;
   const cloudTaskCmd = `schtasks /Create /TN "CM-Asset-360-Agent" /SC HOURLY /MO 1 /RU SYSTEM /RL HIGHEST /F /TR "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\\IT\\collect-windows-asset.ps1 -Endpoint '${cloudEndpoint}' -Token '${tokenPlaceholder}'"`;
+
+  function handleDownloadCmd(mode: 'oneshot' | 'autosync') {
+    const cleanToken = agentToken.trim();
+    if (!cleanToken) {
+      toast.error('กรุณากรอก AGENT_INGEST_TOKEN ก่อนดาวน์โหลดไฟล์ดับเบิลคลิก');
+      return;
+    }
+    if (!supabaseBase) {
+      toast.error('ยังไม่พบ URL ของ Supabase ในระบบ');
+      return;
+    }
+    try {
+      const opts = {
+        endpoint: cloudEndpoint,
+        scriptUrl: scriptPublicUrl,
+        token: cleanToken,
+      };
+      if (mode === 'oneshot') {
+        const content = buildOneShotAgentCmd(opts);
+        triggerTextDownload('CM-Asset-360-Send-Specs.cmd', content);
+        toast.success('ดาวน์โหลด CM-Asset-360-Send-Specs.cmd แล้ว — นำไปดับเบิลคลิกบนเครื่อง Windows ได้ทันที');
+      } else {
+        const content = buildAutoTaskInstallerCmd(opts);
+        triggerTextDownload('CM-Asset-360-Auto-Sync-Setup.cmd', content);
+        toast.success(
+          'ดาวน์โหลด CM-Asset-360-Auto-Sync-Setup.cmd แล้ว — คลิกขวา Run as administrator เพื่อติดตั้งส่งอัตโนมัติทุก 1 ชม.',
+        );
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'สร้างไฟล์ไม่สำเร็จ');
+    }
+  }
   const copyText = async (text: string) => {
     const ok = await safeCopyText(text);
     if (ok) toast.success('คัดลอกคำสั่งแล้ว');
@@ -794,18 +834,18 @@ export default function LanDiscovery() {
                   หรือกดปุ่ม <strong>นำเข้าไฟล์ JSON</strong> ด้านบน
                 </span>
                 <div className="actions" style={{ flexWrap: 'wrap' }}>
+                  <button type="button" className="primary" onClick={() => setTab('agent')}>
+                    <Download size={15} />
+                    สร้างไฟล์ดับเบิลคลิก (.cmd) / GPO
+                  </button>
                   <a
-                    className="button primary"
+                    className="button"
                     href={scriptDownloadHref}
                     download="collect-windows-asset.ps1"
                   >
-                    <Download size={15} />
-                    ดาวน์โหลด Agent (.ps1)
-                  </a>
-                  <button type="button" onClick={() => setTab('agent')}>
                     <Terminal size={15} />
-                    ดูคำสั่งติดตั้ง GPO / Cloud
-                  </button>
+                    ดาวน์โหลด .ps1
+                  </a>
                 </div>
               </div>
             ) : (
@@ -1265,32 +1305,80 @@ export default function LanDiscovery() {
             ดึงสเปกฮาร์ดแวร์เต็ม + Serial + Antivirus + รายชื่อซอฟต์แวร์ที่ติดตั้งทั้งหมด และอัปเดตสถานะออนไลน์หน้ามอนิเตอร์อัตโนมัติ
           </p>
 
-          <div className="filters" style={{ marginBottom: 14 }}>
-            <label style={{ maxWidth: 420 }}>
-              <span>ใส่ AGENT_INGEST_TOKEN เพื่อสร้างคำสั่งพร้อมคัดลอก (ไม่ถูกบันทึกลงเบราว์เซอร์)</span>
-              <input
-                type="password"
-                autoComplete="off"
-                placeholder="วาง Token ที่ตั้งไว้ใน Supabase Secrets (ไม่บังคับ)"
-                value={agentToken}
-                onChange={(e) => setAgentToken(e.target.value)}
-              />
-            </label>
+          <div className="panel padded" style={{ marginBottom: 18 }}>
+            <h3 style={{ marginTop: 0, marginBottom: 6 }}>
+              สร้างไฟล์ดับเบิลคลิก (.cmd) สำเร็จรูปสำหรับแจกใช้ในองค์กร
+            </h3>
+            <p className="muted" style={{ marginTop: 0, marginBottom: 12 }}>
+              กรอก <code>AGENT_INGEST_TOKEN</code> แล้วกดดาวน์โหลดเป็นไฟล์ <code>.cmd</code> ไฟล์เดียวจบ
+              นำไปใส่แฟลชไดรฟ์ แชร์ในโฟลเดอร์กลาง หรือส่งให้พนักงานดับเบิลคลิกเพื่อส่งสเปกเต็ม + รายชื่อซอฟต์แวร์เข้าเว็บได้ทันที
+              *(Token ใช้สร้างไฟล์บนเครื่องคุณเท่านั้น ไม่ถูกบันทึกเก็บไว้ในเบราว์เซอร์หรือฐานข้อมูล)*
+            </p>
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: 10,
+                alignItems: 'flex-end',
+              }}
+            >
+              <label style={{ flex: '1 1 280px', maxWidth: 420 }}>
+                <span>AGENT_INGEST_TOKEN (ค่าที่ตั้งไว้ใน Supabase Secrets)</span>
+                <div className="password-field">
+                  <input
+                    type={showAgentToken ? 'text' : 'password'}
+                    autoComplete="off"
+                    placeholder="กรอก Token เช่น cmf..."
+                    value={agentToken}
+                    onChange={(e) => setAgentToken(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label={showAgentToken ? 'ซ่อน Token' : 'แสดง Token'}
+                    onClick={() => setShowAgentToken((v) => !v)}
+                  >
+                    {showAgentToken ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              </label>
+              <div className="actions" style={{ flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => handleDownloadCmd('oneshot')}
+                >
+                  <Download size={15} />
+                  ดาวน์โหลดไฟล์ดับเบิลคลิกส่งสเปก (.cmd)
+                </button>
+                <button type="button" onClick={() => handleDownloadCmd('autosync')}>
+                  <Download size={15} />
+                  ตัวติดตั้งส่งอัตโนมัติทุก 1 ชม. (.cmd)
+                </button>
+              </div>
+            </div>
+            <small className="muted" style={{ display: 'block', marginTop: 8 }}>
+              • <strong>ไฟล์ดับเบิลคลิกส่งสเปก</strong>: ดับเบิลคลิกได้ทันทีไม่ต้องใช้สิทธิ์ Admin และไม่ต้องก็อปไฟล์ <code>.ps1</code> ตามไป ·{' '}
+              <strong>ตัวติดตั้งส่งอัตโนมัติทุก 1 ชม.</strong>: คลิกขวาเลือก Run as administrator ครั้งเดียวเพื่อส่งสเปกและอัปเดตสถานะออนไลน์หน้า Monitor อัตโนมัติ
+            </small>
           </div>
 
           <div className="agent-cards">
             <article className="agent-card">
-              <h3>1. ส่งเข้า Supabase Cloud จากเครื่อง Windows (แนะนำ — 1 เครื่อง หรือ AD GPO)</h3>
+              <h3>1. ส่งเข้า Supabase Cloud (คำสั่งเดียวไม่ต้องก็อปไฟล์ / AD GPO)</h3>
               <p className="muted">
                 ยิง HTTPS ขาออกเข้า <code>{cloudEndpoint}</code> โดยตรง ใช้ได้ทั้งในออฟฟิศ ต่างสาขา และ Notebook WFH
               </p>
               <p className="muted" style={{ marginBottom: 4 }}>
-                <strong>รันทดสอบบนเครื่องนี้ (วางไฟล์สคริปต์ในโฟลเดอร์เดียวกัน):</strong>
+                <strong>รันคำสั่งเดียวบนเครื่อง Windows ไหนก็ได้ (ดึงสคริปต์จากเว็บอัตโนมัติ):</strong>
               </p>
-              <pre>{cloudSingleCmd}</pre>
+              <pre>{cloudOneLineCmd}</pre>
               <div className="actions" style={{ flexWrap: 'wrap', marginBottom: 10 }}>
+                <button type="button" onClick={() => void copyText(cloudOneLineCmd)}>
+                  <Copy size={14} /> คัดลอกคำสั่งเดียว (ไม่ต้องโหลดไฟล์)
+                </button>
                 <button type="button" onClick={() => void copyText(cloudSingleCmd)}>
-                  <Copy size={14} /> คัดลอกคำสั่งทดสอบ 1 เครื่อง
+                  <Copy size={14} /> คัดลอกคำสั่งแบบมีไฟล์ .ps1 แล้ว
                 </button>
               </div>
               <p className="muted" style={{ marginBottom: 4 }}>
