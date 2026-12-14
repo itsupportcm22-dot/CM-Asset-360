@@ -37,6 +37,7 @@ import { RecordForm } from '../components/RecordForm';
 import { QuickViewDrawer } from '../components/QuickViewDrawer';
 import { CreateUserModal, ResetPasswordModal } from '../components/AdminUserModals';
 import { PrintListModal } from '../components/PrintDocuments';
+import { BulkEditAssetsModal } from '../components/BulkEditAssetsModal';
 import { depreciation, sla } from '../lib/validation';
 import { money } from '../lib/theme';
 import { useLabels } from '../services/labels';
@@ -211,6 +212,7 @@ export default function Records({
   const [deleting, setDeleting] = useState<Row | null>(null);
   const [exporting, setExporting] = useState(false);
   const [printOpen, setPrintOpen] = useState(false);
+  const [bulkEditOpen, setBulkEditOpen] = useState(false);
   const [selectedRoles, setSelectedRoles] = useState<string[]>([]);
   const [roleEditing, setRoleEditing] = useState<Row | null>(null);
   const [createUserOpen, setCreateUserOpen] = useState(() => initialNew && canCreateLiveUser);
@@ -287,6 +289,12 @@ export default function Records({
     queryKey: ['user-role-summary'],
     enabled: isUsers && manageRoles,
     queryFn: async () => ({ roles: await all('roles'), assignments: await all('user_roles') }),
+  });
+  const departmentsBySiteQuery = useQuery({
+    queryKey: ['departments-by-site'],
+    enabled: module.key === 'assets',
+    staleTime: 120000,
+    queryFn: () => all('departments').catch(() => [] as Row[]),
   });
   const roleIdsFor = (userId: string) =>
     rolesQuery.data?.assignments
@@ -503,9 +511,18 @@ export default function Records({
           <div className="bulk-bar">
             <strong>เลือกแล้ว {selectedIds.length} รายการ</strong>
             <div className="actions">
+              {can(grants, 'assets', 'update') && (
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => setBulkEditOpen(true)}
+                >
+                  <Pencil size={15} />
+                  แก้ไขหมวดหมู่ / สาขา / แผนก
+                </button>
+              )}
               <button
                 type="button"
-                className="primary"
                 onClick={() => navigate('/qr?ids=' + encodeURIComponent(selectedIds.join(',')))}
               >
                 <QrCode size={16} />
@@ -519,31 +536,62 @@ export default function Records({
         )}
         {filterFields.length > 0 && (
           <div className="filters">
-            {filterFields.map((f) => (
-              <label key={f.key}>
-                <span>{f.label}</span>
-                <select
-                  value={filters[f.key] ?? ''}
-                  onChange={(e) => {
-                    setFilters({ ...filters, [f.key]: e.target.value });
-                    setPage(0);
-                  }}
-                >
-                  <option value="">ทั้งหมด</option>
-                  {f.options?.map((o) => (
-                    <option key={o} value={o}>
-                      {t(o)}
-                    </option>
-                  ))}
-                  {f.ref &&
-                    Object.entries(labels[f.key] ?? {}).map(([id, label]) => (
+            {filterFields.map((f) => {
+              let refEntries = f.ref ? Object.entries(labels[f.key] ?? {}) : [];
+              if (
+                module.key === 'assets' &&
+                f.key === 'department_id' &&
+                filters.site_id &&
+                departmentsBySiteQuery.data
+              ) {
+                const allowedDeptIds = new Set(
+                  departmentsBySiteQuery.data
+                    .filter((d) => String(d.site_id ?? '') === filters.site_id)
+                    .map((d) => d.id),
+                );
+                refEntries = refEntries.filter(([id]) => allowedDeptIds.has(id));
+              }
+              return (
+                <label key={f.key}>
+                  <span>{f.label}</span>
+                  <select
+                    value={filters[f.key] ?? ''}
+                    onChange={(e) => {
+                      const next = { ...filters, [f.key]: e.target.value };
+                      // Clear selected department when site changes to a site that does not contain it.
+                      if (
+                        module.key === 'assets' &&
+                        f.key === 'site_id' &&
+                        next.department_id &&
+                        e.target.value &&
+                        departmentsBySiteQuery.data
+                      ) {
+                        const dept = departmentsBySiteQuery.data.find(
+                          (d) => d.id === next.department_id,
+                        );
+                        if (dept && String(dept.site_id ?? '') !== e.target.value) {
+                          next.department_id = '';
+                        }
+                      }
+                      setFilters(next);
+                      setPage(0);
+                    }}
+                  >
+                    <option value="">ทั้งหมด</option>
+                    {f.options?.map((o) => (
+                      <option key={o} value={o}>
+                        {t(o)}
+                      </option>
+                    ))}
+                    {refEntries.map(([id, label]) => (
                       <option key={id} value={id}>
                         {label}
                       </option>
                     ))}
-                </select>
-              </label>
-            ))}
+                  </select>
+                </label>
+              );
+            })}
             {module.key === 'assets' && (
               <label>
                 <span>การรับประกัน</span>
@@ -983,6 +1031,17 @@ export default function Records({
             ...activeFilterChips.map((chip) => chip.label),
           ]}
           onClose={() => setPrintOpen(false)}
+        />
+      )}
+      {bulkEditOpen && allowBulkQr && selectedIds.length > 0 && (
+        <BulkEditAssetsModal
+          selectedIds={selectedIds}
+          onDone={() => {
+            setBulkEditOpen(false);
+            setSelectedIds([]);
+            void qc.invalidateQueries();
+          }}
+          onClose={() => setBulkEditOpen(false)}
         />
       )}
       {pending && (

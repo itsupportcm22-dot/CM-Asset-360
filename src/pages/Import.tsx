@@ -31,6 +31,8 @@ type ImportRow = {
   errors: string[];
   note?: string;
   pendingSoftwareName?: string;
+  existingId?: string;
+  updateKeys?: string[];
   state: 'pending' | 'valid' | 'invalid' | 'imported' | 'failed';
   message?: string;
 };
@@ -75,6 +77,7 @@ export default function Import() {
 
   const [moduleKey, setModuleKey] = useState<ImportableModuleKey>(initialModule);
   const [autoCreateSoftware, setAutoCreateSoftware] = useState(true);
+  const [updateExistingByCode, setUpdateExistingByCode] = useState(false);
   const [rows, setRows] = useState<Record<string, Value>[]>([]);
   const [mapping, setMapping] = useState<Record<string, string>>({});
   const [validated, setValidated] = useState<ImportRow[]>([]);
@@ -142,6 +145,7 @@ export default function Import() {
   const supportsAutoSoftware =
     (moduleKey === 'software_licenses' || moduleKey === 'software_installations') &&
     can(grants, 'software', 'create');
+  const supportsUpdateByCode = moduleKey === 'assets' && can(grants, 'assets', 'update');
 
   function selectModule(nextKey: ImportableModuleKey) {
     setModuleKey(nextKey);
@@ -236,6 +240,19 @@ export default function Import() {
         }),
       );
 
+      const existingByCode = new Map<string, Row>();
+      if (moduleKey === 'assets' && supportsUpdateByCode && updateExistingByCode) {
+        try {
+          const existingAssets = await all('assets');
+          for (const a of existingAssets) {
+            const c = String(a.code ?? '').trim().toLowerCase();
+            if (c) existingByCode.set(c, a);
+          }
+        } catch {
+          // Ignore lookup failure; rows will validate as inserts.
+        }
+      }
+
       const seenCodes = new Set<string>();
       const schema = schemaFor(activeModule);
       setValidated(
@@ -243,20 +260,47 @@ export default function Import() {
           const refErrors: string[] = [];
           const values: Record<string, Value> = {};
           const rawByField: Record<string, string> = {};
+          const providedKeys = new Set<string>();
           let pendingSoftwareName: string | undefined;
+          let existingId: string | undefined;
           let note: string | undefined;
 
+          // Peek code first so update-existing mode knows whether this row targets an existing asset.
+          const rawCode = mapping.code ? String(row[mapping.code] ?? '').trim() : '';
+          const matchedExisting =
+            moduleKey === 'assets' && supportsUpdateByCode && updateExistingByCode && rawCode
+              ? existingByCode.get(rawCode.toLowerCase())
+              : undefined;
+
           for (const f of fields) {
-            const rawVal = mapping[f.key]
+            const isMapped = Boolean(mapping[f.key]);
+            const rawVal = isMapped
               ? (row[mapping[f.key]] ?? '')
-              : f.key === 'status' && moduleKey === 'assets'
+              : f.key === 'status' && moduleKey === 'assets' && !matchedExisting
                 ? 'received'
                 : '';
             const rawStr = String(rawVal ?? '').trim();
             rawByField[f.key] = rawStr;
+            if (isMapped && rawStr !== '') providedKeys.add(f.key);
 
             if (f.ref) {
-              const resolved = resolveRefId(rawVal, lookupByRef[f.ref] ?? []);
+              // When matching department_id on assets with a resolved site_id, prefer departments in that site.
+              let candidates = lookupByRef[f.ref] ?? [];
+              if (
+                moduleKey === 'assets' &&
+                f.key === 'department_id' &&
+                values.site_id &&
+                candidates.length
+              ) {
+                const sameSite = candidates.filter(
+                  (c) => String(c.site_id ?? '') === String(values.site_id),
+                );
+                if (sameSite.length) {
+                  const siteMatch = resolveRefId(rawVal, sameSite);
+                  if (siteMatch !== null) candidates = sameSite;
+                }
+              }
+              const resolved = resolveRefId(rawVal, candidates);
               if (resolved === null) {
                 if (f.ref === 'software' && supportsAutoSoftware && autoCreateSoftware && rawStr) {
                   pendingSoftwareName = rawStr;
@@ -280,6 +324,43 @@ export default function Import() {
             }
           }
 
+          // Auto-derive site_id and company_id on assets when department_id or site_id is provided.
+          if (moduleKey === 'assets') {
+            if (!values.site_id && values.department_id) {
+              const dept = (lookupByRef.departments ?? []).find((d) => d.id === values.department_id);
+              if (dept?.site_id) {
+                values.site_id = String(dept.site_id);
+                if (providedKeys.has('department_id')) providedKeys.add('site_id');
+              }
+            }
+            if (!values.company_id && values.site_id) {
+              const site = (lookupByRef.sites ?? []).find((s) => s.id === values.site_id);
+              if (site?.company_id) {
+                values.company_id = String(site.company_id);
+                if (providedKeys.has('site_id')) providedKeys.add('company_id');
+              }
+            }
+          }
+
+          if (matchedExisting) {
+            existingId = matchedExisting.id;
+            if (matchedExisting.status === 'disposed') {
+              refErrors.push('ไม่สามารถอัปเดตทรัพย์สินที่จำหน่ายแล้ว');
+            } else {
+              // Preserve existing required name/status if omitted in a partial update spreadsheet.
+              if (!values.name && matchedExisting.name) values.name = matchedExisting.name;
+              if (!values.status && matchedExisting.status) values.status = matchedExisting.status;
+              if (
+                providedKeys.has('status') &&
+                values.status !== matchedExisting.status &&
+                ['retired', 'disposed', 'assigned', 'loaned'].includes(String(values.status))
+              ) {
+                refErrors.push('ไม่สามารถเปลี่ยนสถานะเป็นจำหน่าย/เลิกใช้/มอบหมาย/ให้ยืม ผ่านการนำเข้าโดยตรง');
+              }
+              note = `จะอัปเดตทรัพย์สินเดิม (${String(matchedExisting.code ?? rawCode)})`;
+            }
+          }
+
           const parsed = schema.safeParse(values);
           const schemaErrors = parsed.success
             ? []
@@ -287,16 +368,27 @@ export default function Import() {
                 (i) => fieldLabel(String(i.path[0]), fields) + ': ' + i.message,
               );
           const errors = [...refErrors, ...schemaErrors];
-          if (values.code && seenCodes.has(String(values.code))) errors.push('รหัสซ้ำในไฟล์นี้');
-          if (values.code) seenCodes.add(String(values.code));
+          if (values.code && seenCodes.has(String(values.code).toLowerCase())) {
+            errors.push('รหัสซ้ำในไฟล์นี้');
+          }
+          if (values.code) seenCodes.add(String(values.code).toLowerCase());
 
           return {
             index: index + 2,
-            label: buildRowLabel(moduleKey, rawByField, Object.values(row)[0] ?? ''),
+            label: buildRowLabel(
+              moduleKey,
+              {
+                ...rawByField,
+                name: rawByField.name || String(matchedExisting?.name ?? ''),
+              },
+              Object.values(row)[0] ?? '',
+            ),
             values: parsed.success ? (parsed.data as Record<string, Value>) : values,
             errors,
             note,
             pendingSoftwareName,
+            existingId,
+            updateKeys: existingId ? [...providedKeys] : undefined,
             state: errors.length ? 'invalid' : 'valid',
           };
         }),
@@ -311,6 +403,7 @@ export default function Import() {
   async function run() {
     setBusy(true);
     let success = 0;
+    let updated = 0;
     let failed = 0;
     let createdSoftwareCount = 0;
     const validTargets = validated.filter((r) => r.state === 'valid');
@@ -323,24 +416,47 @@ export default function Import() {
 
     for (const row of next.filter((r) => r.state === 'valid')) {
       try {
-        const payload: Record<string, Value | undefined> = { ...row.values };
-        if (row.pendingSoftwareName) {
-          const swKey = row.pendingSoftwareName.trim().toLowerCase();
-          let swId = createdSoftwareIds.get(swKey);
-          if (!swId) {
-            const createdSw = await save('software', { name: row.pendingSoftwareName.trim() });
-            swId = createdSw.id;
-            createdSoftwareIds.set(swKey, swId);
-            createdSoftwareCount++;
+        if (row.existingId && row.updateKeys) {
+          const patch: Record<string, Value | undefined> = {};
+          for (const key of row.updateKeys) {
+            if (key === 'code') continue;
+            patch[key] = row.values[key];
           }
-          payload.software_id = swId;
+          if (patch.site_id && !patch.building_id) {
+            patch.building_id = null;
+            patch.location_id = null;
+          }
+          if (Object.keys(patch).length === 0) {
+            success++;
+            row.state = 'imported';
+            row.message = 'ไม่มีข้อมูลเปลี่ยนแปลง';
+          } else {
+            await save(moduleKey, patch, row.existingId);
+            success++;
+            updated++;
+            row.state = 'imported';
+            row.message = 'อัปเดตข้อมูลเดิมสำเร็จ';
+          }
+        } else {
+          const payload: Record<string, Value | undefined> = { ...row.values };
+          if (row.pendingSoftwareName) {
+            const swKey = row.pendingSoftwareName.trim().toLowerCase();
+            let swId = createdSoftwareIds.get(swKey);
+            if (!swId) {
+              const createdSw = await save('software', { name: row.pendingSoftwareName.trim() });
+              swId = createdSw.id;
+              createdSoftwareIds.set(swKey, swId);
+              createdSoftwareCount++;
+            }
+            payload.software_id = swId;
+          }
+          await save(moduleKey, payload);
+          success++;
+          row.state = 'imported';
+          row.message = row.pendingSoftwareName
+            ? `นำเข้าสำเร็จ (เชื่อมซอฟต์แวร์ "${row.pendingSoftwareName}")`
+            : 'นำเข้าสำเร็จ';
         }
-        await save(moduleKey, payload);
-        success++;
-        row.state = 'imported';
-        row.message = row.pendingSoftwareName
-          ? `นำเข้าสำเร็จ (เชื่อมซอฟต์แวร์ "${row.pendingSoftwareName}")`
-          : 'นำเข้าสำเร็จ';
       } catch (e) {
         failed++;
         row.state = 'failed';
@@ -352,9 +468,10 @@ export default function Import() {
       }
     }
     setValidated(next);
+    const updateNote = updated ? ` (อัปเดตเดิม ${updated} แถว)` : '';
     const swNote = createdSoftwareCount ? ` · สร้างซอฟต์แวร์ใหม่อัตโนมัติ ${createdSoftwareCount} รายการ` : '';
     setResult(
-      `นำเข้าสำเร็จ ${success} แถว · ไม่สำเร็จ ${failed} แถว · ข้าม ${next.length - success - failed} แถว${swNote} — ตรวจสอบผลแต่ละแถวด้านล่าง`,
+      `นำเข้าสำเร็จ ${success} แถว${updateNote} · ไม่สำเร็จ ${failed} แถว · ข้าม ${next.length - success - failed} แถว${swNote} — ตรวจสอบผลแต่ละแถวด้านล่าง`,
     );
     void qc.invalidateQueries();
     setBusy(false);
@@ -446,6 +563,33 @@ export default function Import() {
           <p className="muted" style={{ marginTop: 8, marginBottom: 12 }}>
             {MODULE_IMPORT_HINTS[moduleKey]}
           </p>
+        )}
+
+        {supportsUpdateByCode && (
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 8,
+              marginBottom: 14,
+              cursor: 'pointer',
+              fontSize: '0.9rem',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={updateExistingByCode}
+              disabled={busy}
+              onChange={(e) => {
+                setUpdateExistingByCode(e.target.checked);
+                setValidated([]);
+              }}
+            />
+            <Sparkles size={15} />
+            <span>
+              อัปเดตข้อมูลทรัพย์สินเดิมหากพบรหัสทรัพย์สินซ้ำในระบบ (เติมหมวดหมู่ / สาขา / แผนก ทีละหลายรายการจาก Excel ได้โดยไม่ทับช่องที่เว้นว่าง)
+            </span>
+          </label>
         )}
 
         {supportsAutoSoftware && (

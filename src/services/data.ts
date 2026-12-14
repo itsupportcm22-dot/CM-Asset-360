@@ -409,23 +409,32 @@ async function saveInside(
           if (plan) plan.last_maintenance = format(new Date(String(record.finished_at)), 'yyyy-MM-dd');
         }
       }
-      if (key === 'assets' && old) {
-        if (old.status === 'disposed') throw new Error('ทรัพย์สินนี้จำหน่ายแล้ว ไม่สามารถแก้ไขได้');
-        for (const field of [
-          'employee_id',
-          'custodian_id',
-          'location_id',
-          'department_id',
-          'site_id',
-          'building_id',
-        ])
-          if (record[field] !== old[field])
-            throw new Error('กรุณาใช้การมอบหมายหรือเคลื่อนย้ายเพื่อเปลี่ยนผู้รับผิดชอบและสถานที่');
-        if (
-          record.status !== old.status &&
-          ['retired', 'disposed', 'assigned', 'loaned'].includes(String(record.status))
-        )
-          throw new Error('กรุณาเปลี่ยนสถานะนี้ผ่านขั้นตอนมอบหมายหรือจำหน่ายทรัพย์สิน');
+      if (key === 'assets') {
+        if (old) {
+          if (old.status === 'disposed') throw new Error('ทรัพย์สินนี้จำหน่ายแล้ว ไม่สามารถแก้ไขได้');
+          if (
+            record.status !== old.status &&
+            ['retired', 'disposed', 'assigned', 'loaned'].includes(String(record.status))
+          )
+            throw new Error('กรุณาเปลี่ยนสถานะนี้ผ่านขั้นตอนมอบหมายหรือจำหน่ายทรัพย์สิน');
+        }
+        // Mirror DB hierarchy auto-derivation: location -> building -> site -> company, or department -> site.
+        if (!record.building_id && record.location_id) {
+          const loc = db.locations.find((l) => l.id === record.location_id);
+          if (loc?.building_id) record.building_id = loc.building_id;
+        }
+        if (!record.site_id && record.building_id) {
+          const bldg = db.buildings.find((b) => b.id === record.building_id);
+          if (bldg?.site_id) record.site_id = bldg.site_id;
+        }
+        if (!record.site_id && record.department_id) {
+          const dept = db.departments.find((d) => d.id === record.department_id);
+          if (dept?.site_id) record.site_id = dept.site_id;
+        }
+        if (!record.company_id && record.site_id) {
+          const site = db.sites.find((s) => s.id === record.site_id);
+          if (site?.company_id) record.company_id = site.company_id;
+        }
       }
 
       if (key === 'inventory_transactions') {

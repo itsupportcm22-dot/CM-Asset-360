@@ -421,6 +421,21 @@ await check('custodian return and disposal approval clear custodian_id for offbo
   assert.equal(safeBad, null);
 });
 
+await check('direct asset site/department edit works, auto-derives hierarchy, and still blocks direct disposal', async () => {
+  const co = await insert("insert into public.companies(name) values('Co Hierarchy') returning id");
+  const s1 = await insert(`insert into public.sites(name,company_id) values('Branch 1','${co.id}') returning id`);
+  const d1 = await insert(`insert into public.departments(name,site_id) values('Dept 1','${s1.id}') returning id`);
+  const a7 = await insert("insert into public.assets(name,status) values('Edit Test PC','active') returning id");
+  // Updating department_id directly should succeed and auto-derive site_id + company_id
+  await db.exec(`update public.assets set department_id='${d1.id}' where id='${a7.id}'`);
+  const updated = (await db.query(`select company_id, site_id, department_id from public.assets where id='${a7.id}'`)).rows[0];
+  assert.equal(updated.department_id, d1.id);
+  assert.equal(updated.site_id, s1.id);
+  assert.equal(updated.company_id, co.id);
+  // Direct jump to disposed status must still be rejected
+  await assert.rejects(db.exec(`update public.assets set status='disposed' where id='${a7.id}'`));
+});
+
 await check('seed data loads in the migrated database', async () => {
   const seedDb = new PGlite();
   await seedDb.exec(bootstrap);

@@ -61,8 +61,8 @@ insert into public.software_licenses(id,name,software_id,purchased_quantity,lice
 insert into public.software_installations(id,software_id,asset_id,installed_date) values('10000000-0000-4000-8000-000000000153','10000000-0000-4000-8000-000000000152','10000000-0000-4000-8000-000000000132','2026-08-26') on conflict(id) do nothing;
 insert into public.contracts(id,code,name,vendor_id,start_date,end_date,value,warning_days) values('10000000-0000-4000-8000-000000000155','CTR-2026-001','Infrastructure support','10000000-0000-4000-8000-000000000130','2025-11-09','2026-11-09',120000,60) on conflict(id) do nothing;
 insert into public.depreciation_records(id,asset_id,acquisition_cost,salvage_value,useful_life,start_date) values('10000000-0000-4000-8000-000000000156','10000000-0000-4000-8000-000000000132',18000,1800,5,'2025-12-09') on conflict(id) do nothing;
-insert into public.system_settings(id,name,value) values('10000000-0000-4000-8000-000000000167','warranty_warning_days','30') on conflict(id) do nothing;
-insert into public.system_settings(id,name,value) values('10000000-0000-4000-8000-000000000168','license_warning_days','30') on conflict(id) do nothing;
+insert into public.system_settings(id,name,value) values('10000000-0000-4000-8000-000000000167','warranty_warning_days','30') on conflict do nothing;
+insert into public.system_settings(id,name,value) values('10000000-0000-4000-8000-000000000168','license_warning_days','30') on conflict do nothing;
 insert into public.inventory_transactions(part_id,kind,quantity,unit_cost,reason) values('10000000-0000-4000-8000-000000000150','Receive',2,650,'Demo opening balance');
 insert into public.inventory_transactions(part_id,kind,quantity,unit_cost,reason) values('10000000-0000-4000-8000-000000000151','Receive',12,1250,'Demo opening balance');
 select setval('public.assets_number_seq',greatest((select count(*) from public.assets),1));
