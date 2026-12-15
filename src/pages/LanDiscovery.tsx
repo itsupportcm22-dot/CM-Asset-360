@@ -187,7 +187,7 @@ export default function LanDiscovery() {
   const targetDepartments = useMemo(() => {
     const depts = dataQuery.data?.departments ?? [];
     if (!targetSiteId) return depts;
-    return depts.filter((d) => String(d.site_id ?? '') === targetSiteId);
+    return depts.filter((d) => !d.site_id || String(d.site_id) === targetSiteId);
   }, [dataQuery.data?.departments, targetSiteId]);
 
   // Persist a batch of discovered/agent devices into `discovered_devices` (deduplicated by fingerprint).
@@ -1066,7 +1066,7 @@ export default function LanDiscovery() {
                     setTargetSiteId(nextSite);
                     if (nextSite && targetDeptId) {
                       const dept = dataQuery.data?.departments.find((d) => d.id === targetDeptId);
-                      if (dept && String(dept.site_id ?? '') !== nextSite) setTargetDeptId('');
+                      if (dept?.site_id && String(dept.site_id) !== nextSite) setTargetDeptId('');
                     }
                   }}
                 >

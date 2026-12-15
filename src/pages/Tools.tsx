@@ -76,7 +76,7 @@ export function Reports() {
   const visibleDepartments = useMemo(() => {
     const depts = refLists.data?.departments ?? [];
     if (!siteFilter || !hasSiteField) return depts;
-    return depts.filter((d) => String(d.site_id ?? '') === siteFilter);
+    return depts.filter((d) => !d.site_id || String(d.site_id) === siteFilter);
   }, [refLists.data?.departments, siteFilter, hasSiteField]);
 
   const activeFilters = useMemo(() => {
@@ -188,7 +188,7 @@ export function Reports() {
                   setSiteFilter(nextSite);
                   if (nextSite && deptFilter) {
                     const dept = refLists.data?.departments.find((d) => d.id === deptFilter);
-                    if (dept && String(dept.site_id ?? '') !== nextSite) setDeptFilter('');
+                    if (dept?.site_id && String(dept.site_id) !== nextSite) setDeptFilter('');
                   }
                 }}
               >
@@ -384,7 +384,7 @@ export function Labels() {
   const visibleDepartments = useMemo(() => {
     const depts = refLists.data?.departments ?? [];
     if (!siteFilter) return depts;
-    return depts.filter((d) => String(d.site_id ?? '') === siteFilter);
+    return depts.filter((d) => !d.site_id || String(d.site_id) === siteFilter);
   }, [refLists.data?.departments, siteFilter]);
 
   const filters = useMemo(() => {

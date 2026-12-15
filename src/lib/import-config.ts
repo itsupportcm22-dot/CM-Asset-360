@@ -3,6 +3,7 @@ import { fieldLabel, localizeExportRows, t } from './locale';
 
 export const IMPORTABLE_MODULES = [
   'assets',
+  'departments',
   'software',
   'software_licenses',
   'software_installations',
@@ -21,6 +22,8 @@ export function isImportableModule(key: string): key is ImportableModuleKey {
 }
 
 export const MODULE_IMPORT_HINTS: Partial<Record<ImportableModuleKey, string>> = {
+  departments:
+    'นำเข้าข้อมูลแผนกทีละหลายรายการจาก Excel / CSV ใช้เฉพาะคอลัมน์ "รหัสแผนก" และ "ชื่อแผนก" (เลือกอัปเดตชื่อแผนกเดิมอัตโนมัติได้เมื่อรหัสแผนกซ้ำในระบบ)',
   software:
     'นำเข้าทะเบียนซอฟต์แวร์ทีละหลายรายการ เช่น Microsoft 365, Windows, Adobe หรือโปรแกรมใช้งานภายใน เพื่อใช้อ้างอิงตอนบันทึกสิทธิ์ใช้งานและการติดตั้ง',
   software_licenses:
@@ -43,6 +46,11 @@ export const TEMPLATE_EXAMPLES: Record<ImportableModuleKey, Record<string, Value
       category_id: 'คอมพิวเตอร์',
       department_id: 'เทคโนโลยีสารสนเทศ',
     },
+  ],
+  departments: [
+    { code: 'IT', name: 'เทคโนโลยีสารสนเทศ' },
+    { code: 'ACC', name: 'บัญชีและการเงิน' },
+    { code: 'HR', name: 'ทรัพยากรบุคคล' },
   ],
   software: [
     {
@@ -184,7 +192,36 @@ export const TEMPLATE_EXAMPLES: Record<ImportableModuleKey, Record<string, Value
 };
 
 const HEADER_ALIASES: Record<string, string[]> = {
-  name: ['name', 'title', 'software name', 'license name', 'ชื่อ', 'ชื่อซอฟต์แวร์', 'ชื่อสิทธิ์ใช้งาน', 'ชื่อไลเซนส์', 'ชื่อรายการ'],
+  code: [
+    'code',
+    'dept_code',
+    'dept code',
+    'department_code',
+    'department code',
+    'รหัส',
+    'รหัสแผนก',
+    'รหัสทรัพย์สิน',
+    'รหัสพนักงาน',
+    'รหัสผู้ขาย',
+    'รหัสอะไหล่',
+  ],
+  name: [
+    'name',
+    'title',
+    'dept_name',
+    'dept name',
+    'department_name',
+    'department name',
+    'software name',
+    'license name',
+    'ชื่อ',
+    'ชื่อแผนก',
+    'แผนก',
+    'ชื่อซอฟต์แวร์',
+    'ชื่อสิทธิ์ใช้งาน',
+    'ชื่อไลเซนส์',
+    'ชื่อรายการ',
+  ],
   publisher: ['publisher', 'vendor name', 'manufacturer', 'ผู้พัฒนา', 'ผู้ผลิต', 'ค่ายซอฟต์แวร์'],
   version: ['version', 'ver', 'รุ่น', 'เวอร์ชัน'],
   license_model: ['license_model', 'license model', 'model', 'รูปแบบสิทธิ์ใช้งาน', 'รูปแบบลิขสิทธิ์', 'รูปแบบไลเซนส์'],

@@ -145,7 +145,9 @@ export default function Import() {
   const supportsAutoSoftware =
     (moduleKey === 'software_licenses' || moduleKey === 'software_installations') &&
     can(grants, 'software', 'create');
-  const supportsUpdateByCode = moduleKey === 'assets' && can(grants, 'assets', 'update');
+  const supportsUpdateByCode =
+    (moduleKey === 'assets' && can(grants, 'assets', 'update')) ||
+    (moduleKey === 'departments' && can(grants, 'departments', 'update'));
 
   function selectModule(nextKey: ImportableModuleKey) {
     setModuleKey(nextKey);
@@ -241,12 +243,12 @@ export default function Import() {
       );
 
       const existingByCode = new Map<string, Row>();
-      if (moduleKey === 'assets' && supportsUpdateByCode && updateExistingByCode) {
+      if (supportsUpdateByCode && updateExistingByCode) {
         try {
-          const existingAssets = await all('assets');
-          for (const a of existingAssets) {
-            const c = String(a.code ?? '').trim().toLowerCase();
-            if (c) existingByCode.set(c, a);
+          const existingRows = await all(moduleKey);
+          for (const item of existingRows) {
+            const c = String(item.code ?? '').trim().toLowerCase();
+            if (c) existingByCode.set(c, item);
           }
         } catch {
           // Ignore lookup failure; rows will validate as inserts.
@@ -265,10 +267,10 @@ export default function Import() {
           let existingId: string | undefined;
           let note: string | undefined;
 
-          // Peek code first so update-existing mode knows whether this row targets an existing asset.
+          // Peek code first so update-existing mode knows whether this row targets an existing record.
           const rawCode = mapping.code ? String(row[mapping.code] ?? '').trim() : '';
           const matchedExisting =
-            moduleKey === 'assets' && supportsUpdateByCode && updateExistingByCode && rawCode
+            supportsUpdateByCode && updateExistingByCode && rawCode
               ? existingByCode.get(rawCode.toLowerCase())
               : undefined;
 
@@ -344,20 +346,27 @@ export default function Import() {
 
           if (matchedExisting) {
             existingId = matchedExisting.id;
-            if (matchedExisting.status === 'disposed') {
-              refErrors.push('ไม่สามารถอัปเดตทรัพย์สินที่จำหน่ายแล้ว');
-            } else {
-              // Preserve existing required name/status if omitted in a partial update spreadsheet.
-              if (!values.name && matchedExisting.name) values.name = matchedExisting.name;
-              if (!values.status && matchedExisting.status) values.status = matchedExisting.status;
-              if (
-                providedKeys.has('status') &&
-                values.status !== matchedExisting.status &&
-                ['retired', 'disposed', 'assigned', 'loaned'].includes(String(values.status))
-              ) {
-                refErrors.push('ไม่สามารถเปลี่ยนสถานะเป็นจำหน่าย/เลิกใช้/มอบหมาย/ให้ยืม ผ่านการนำเข้าโดยตรง');
+            if (moduleKey === 'assets') {
+              if (matchedExisting.status === 'disposed') {
+                refErrors.push('ไม่สามารถอัปเดตทรัพย์สินที่จำหน่ายแล้ว');
+              } else {
+                // Preserve existing required name/status if omitted in a partial update spreadsheet.
+                if (!values.name && matchedExisting.name) values.name = matchedExisting.name;
+                if (!values.status && matchedExisting.status) values.status = matchedExisting.status;
+                if (
+                  providedKeys.has('status') &&
+                  values.status !== matchedExisting.status &&
+                  ['retired', 'disposed', 'assigned', 'loaned'].includes(String(values.status))
+                ) {
+                  refErrors.push(
+                    'ไม่สามารถเปลี่ยนสถานะเป็นจำหน่าย/เลิกใช้/มอบหมาย/ให้ยืม ผ่านการนำเข้าโดยตรง',
+                  );
+                }
+                note = `จะอัปเดตทรัพย์สินเดิม (${String(matchedExisting.code ?? rawCode)})`;
               }
-              note = `จะอัปเดตทรัพย์สินเดิม (${String(matchedExisting.code ?? rawCode)})`;
+            } else {
+              if (!values.name && matchedExisting.name) values.name = matchedExisting.name;
+              note = `จะอัปเดต${activeModule.singular}เดิม (${String(matchedExisting.code ?? rawCode)})`;
             }
           }
 
@@ -422,7 +431,7 @@ export default function Import() {
             if (key === 'code') continue;
             patch[key] = row.values[key];
           }
-          if (patch.site_id && !patch.building_id) {
+          if (moduleKey === 'assets' && patch.site_id && !patch.building_id) {
             patch.building_id = null;
             patch.location_id = null;
           }
@@ -511,8 +520,21 @@ export default function Import() {
               ))}
             </select>
           </label>
-          {(allowedModules.includes('software') || allowedModules.includes('software_licenses')) && (
+          {(allowedModules.includes('departments') ||
+            allowedModules.includes('software') ||
+            allowedModules.includes('software_licenses')) && (
             <div className="actions" style={{ alignSelf: 'flex-end', flexWrap: 'wrap' }}>
+              {allowedModules.includes('departments') && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className={moduleKey === 'departments' ? 'primary' : undefined}
+                  onClick={() => selectModule('departments')}
+                >
+                  <FileSpreadsheet size={15} />
+                  แผนก
+                </button>
+              )}
               {allowedModules.includes('software') && (
                 <button
                   type="button"
@@ -587,7 +609,9 @@ export default function Import() {
             />
             <Sparkles size={15} />
             <span>
-              อัปเดตข้อมูลทรัพย์สินเดิมหากพบรหัสทรัพย์สินซ้ำในระบบ (เติมหมวดหมู่ / สาขา / แผนก ทีละหลายรายการจาก Excel ได้โดยไม่ทับช่องที่เว้นว่าง)
+              {moduleKey === 'departments'
+                ? 'อัปเดตชื่อแผนกเดิมหากพบรหัสแผนกซ้ำในระบบ (หากไม่พบจะเพิ่มแผนกใหม่ให้อัตโนมัติ)'
+                : 'อัปเดตข้อมูลทรัพย์สินเดิมหากพบรหัสทรัพย์สินซ้ำในระบบ (เติมหมวดหมู่ / สาขา / แผนก ทีละหลายรายการจาก Excel ได้โดยไม่ทับช่องที่เว้นว่าง)'}
             </span>
           </label>
         )}

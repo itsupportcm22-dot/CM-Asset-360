@@ -19,6 +19,8 @@ export const thaiLabels: Record<string, string> = {
   Location: 'สถานที่',
   Departments: 'แผนก',
   Department: 'แผนก',
+  'Department code': 'รหัสแผนก',
+  'Department name': 'ชื่อแผนก',
   Employees: 'พนักงาน',
   Employee: 'พนักงาน',
   Categories: 'หมวดหมู่ทรัพย์สิน',

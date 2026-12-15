@@ -93,7 +93,10 @@ export const modules: Module[] = [
     f('floor', 'Floor'),
     s('kind', 'Type', ['Room', 'Area', 'Floor']),
   ]),
-  make('departments', 'Departments', 'Asset Management', [...basic, r('site_id', 'Site', 'sites')]),
+  make('departments', 'Departments', 'Asset Management', [
+    f('code', 'Department code'),
+    f('name', 'Department name', 'text', { required: true }),
+  ]),
   make('employees', 'Employees', 'Administration', [
     ...basic,
     f('email', 'Email', 'email'),

@@ -123,7 +123,7 @@ export default function Depreciation() {
   const visibleDepartments = useMemo(() => {
     const allDepts = query.data?.departments ?? [];
     if (!siteFilter) return allDepts;
-    return allDepts.filter((d) => String(d.site_id ?? '') === siteFilter);
+    return allDepts.filter((d) => !d.site_id || String(d.site_id) === siteFilter);
   }, [query.data?.departments, siteFilter]);
 
   const filtered = useMemo(() => {
@@ -384,11 +384,8 @@ export default function Depreciation() {
                 onChange={(e) => {
                   const nextSite = e.target.value;
                   setSiteFilter(nextSite);
-                  if (
-                    nextSite &&
-                    deptFilter &&
-                    query.data?.deptSiteMap[deptFilter] !== nextSite
-                  ) {
+                  const deptSite = deptFilter ? query.data?.deptSiteMap[deptFilter] : '';
+                  if (nextSite && deptSite && deptSite !== nextSite) {
                     setDeptFilter('');
                   }
                   setPage(0);

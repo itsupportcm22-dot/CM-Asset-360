@@ -217,17 +217,14 @@ export function RecordForm({
       setValue('site_id', '', { shouldDirty: true });
       setValue('building_id', '', { shouldDirty: true });
       setValue('location_id', '', { shouldDirty: true });
-      setValue('department_id', '', { shouldDirty: true });
     } else if (fieldKey === 'site_id') {
       setValue('building_id', '', { shouldDirty: true });
       setValue('location_id', '', { shouldDirty: true });
-      setValue('department_id', '', { shouldDirty: true });
     } else if (fieldKey === 'building_id') {
       setValue('location_id', '', { shouldDirty: true });
     } else if (fieldKey === 'to_site_id') {
       setValue('to_building_id', '', { shouldDirty: true });
       setValue('to_location_id', '', { shouldDirty: true });
-      setValue('to_department_id', '', { shouldDirty: true });
     } else if (fieldKey === 'to_building_id') {
       setValue('to_location_id', '', { shouldDirty: true });
     } else if (fieldKey === 'category_id') {
@@ -260,10 +257,8 @@ export function RecordForm({
   function cascadeFiltersFor(field: Field): Record<string, string> | undefined {
     if (field.key === 'site_id' && watchedCompany) return { company_id: watchedCompany };
     if (field.key === 'building_id' && watchedSite) return { site_id: watchedSite };
-    if (field.key === 'department_id' && watchedSite) return { site_id: watchedSite };
     if (field.key === 'location_id' && watchedBuilding) return { building_id: watchedBuilding };
     if (field.key === 'to_building_id' && watchedToSite) return { site_id: watchedToSite };
-    if (field.key === 'to_department_id' && watchedToSite) return { site_id: watchedToSite };
     if (field.key === 'to_location_id' && watchedToBuilding) return { building_id: watchedToBuilding };
     if (field.key === 'subcategory_id' && watchedCategory) return { category_id: watchedCategory };
     if (field.key === 'model_id' && watchedBrand) return { brand_id: watchedBrand };

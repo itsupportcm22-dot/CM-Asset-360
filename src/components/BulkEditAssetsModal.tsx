@@ -43,7 +43,7 @@ export function BulkEditAssetsModal({
 
   const filteredDepartments = useMemo(() => {
     const list = lookups.data?.departments ?? [];
-    return siteId ? list.filter((d) => String(d.site_id ?? '') === siteId) : list;
+    return siteId ? list.filter((d) => !d.site_id || String(d.site_id) === siteId) : list;
   }, [lookups.data?.departments, siteId]);
 
   const hasAnyChange = Boolean(categoryId || siteId || buildingId || departmentId);
@@ -152,9 +152,13 @@ export function BulkEditAssetsModal({
               value={siteId}
               disabled={busy || lookups.isPending}
               onChange={(e) => {
-                setSiteId(e.target.value);
+                const nextSite = e.target.value;
+                setSiteId(nextSite);
                 setBuildingId('');
-                setDepartmentId('');
+                if (nextSite && departmentId) {
+                  const dept = (lookups.data?.departments ?? []).find((d) => d.id === departmentId);
+                  if (dept?.site_id && String(dept.site_id) !== nextSite) setDepartmentId('');
+                }
               }}
             >
               <option value="">— ไม่เปลี่ยนแปลง —</option>

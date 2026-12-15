@@ -137,12 +137,15 @@ export async function exportRows(module: Module, filters: Parameters<typeof list
   XLSX.writeFile(wb, module.key + '-' + localToday() + '.xlsx');
 }
 
-function loadSavedColumns(moduleKey: string, fallback: string[]): string[] {
+function loadSavedColumns(moduleKey: string, fallback: string[], validKeys: string[]): string[] {
   try {
     const raw = localStorage.getItem('cm-asset-360-cols-v2:' + moduleKey);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed.map(String) : fallback;
+    if (!Array.isArray(parsed) || parsed.length === 0) return fallback;
+    const validSet = new Set(validKeys);
+    const cleaned = parsed.map(String).filter((k) => validSet.has(k));
+    return cleaned.length > 0 ? cleaned : fallback;
   } catch {
     return fallback;
   }
@@ -203,7 +206,11 @@ export default function Records({
     parseFiltersFromParams(searchParams),
   );
   const [columns, setColumns] = useState<string[]>(() =>
-    loadSavedColumns(module.key, module.columns),
+    loadSavedColumns(
+      module.key,
+      module.columns,
+      module.fields.map((f) => f.key),
+    ),
   );
   const [showColumns, setShowColumns] = useState(false);
   const [editing, setEditing] = useState<Row | undefined>();
@@ -591,7 +598,7 @@ export default function Records({
               ) {
                 const allowedDeptIds = new Set(
                   departmentsBySiteQuery.data
-                    .filter((d) => String(d.site_id ?? '') === filters.site_id)
+                    .filter((d) => !d.site_id || String(d.site_id) === filters.site_id)
                     .map((d) => d.id),
                 );
                 refEntries = refEntries.filter(([id]) => allowedDeptIds.has(id));
@@ -614,7 +621,7 @@ export default function Records({
                         const dept = departmentsBySiteQuery.data.find(
                           (d) => d.id === next.department_id,
                         );
-                        if (dept && String(dept.site_id ?? '') !== e.target.value) {
+                        if (dept?.site_id && String(dept.site_id) !== e.target.value) {
                           next.department_id = '';
                         }
                       }

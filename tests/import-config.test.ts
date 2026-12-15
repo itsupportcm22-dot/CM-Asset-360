@@ -154,4 +154,30 @@ describe('Software & License bulk import config', () => {
     );
     expect(resolved.some((i) => i.id === 'asset-import')).toBe(true);
   });
+
+  it('keeps departments strictly to code and name and builds a valid import template', () => {
+    const deptMod = byKey.departments;
+    expect(deptMod.fields.map((f) => f.key)).toEqual(['code', 'name']);
+    expect(deptMod.columns).toEqual(['code', 'name']);
+    expect(deptMod.fields.map((f) => f.label)).toEqual(['รหัสแผนก', 'ชื่อแผนก']);
+    expect(isImportableModule('departments')).toBe(true);
+
+    const tpl = buildTemplateSheets('departments', deptMod.title, deptMod.fields);
+    expect(tpl.dataRows.length).toBeGreaterThanOrEqual(2);
+    expect(Object.keys(tpl.dataRows[0])).toEqual(['รหัสแผนก', 'ชื่อแผนก']);
+
+    const thaiMap = buildSmartMapping(['รหัสแผนก', 'ชื่อแผนก'], deptMod.fields);
+    expect(thaiMap).toEqual({ code: 'รหัสแผนก', name: 'ชื่อแผนก' });
+    const engMap = buildSmartMapping(['dept_code', 'dept_name'], deptMod.fields);
+    expect(engMap).toEqual({ code: 'dept_code', name: 'dept_name' });
+
+    const schema = schemaFor(deptMod);
+    for (const row of tpl.dataRows) {
+      const parsed = schema.safeParse({
+        code: String(row['รหัสแผนก'] ?? ''),
+        name: String(row['ชื่อแผนก'] ?? ''),
+      });
+      expect(parsed.success).toBe(true);
+    }
+  });
 });
