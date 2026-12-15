@@ -122,7 +122,7 @@ export function CreateUserModal({
   }
 
   return (
-    <Modal title="เพิ่มผู้ใช้งานใหม่" onClose={onClose}>
+    <Modal title="เพิ่มผู้ใช้งานใหม่" onClose={onClose} busy={busy}>
       {createdSummary ? (
         <div style={{ display: 'grid', gap: 14 }}>
           <p className="notice" style={{ margin: 0 }}>
@@ -364,7 +364,7 @@ export function ResetPasswordModal({ user, onClose }: ResetPasswordModalProps) {
   }
 
   return (
-    <Modal title={'ตั้งรหัสผ่านใหม่ · ' + String(user.name ?? user.email ?? '')} onClose={onClose}>
+    <Modal title={'ตั้งรหัสผ่านใหม่ · ' + String(user.name ?? user.email ?? '')} onClose={onClose} busy={busy}>
       {savedPassword ? (
         <div style={{ display: 'grid', gap: 14 }}>
           <p className="notice" style={{ margin: 0 }}>

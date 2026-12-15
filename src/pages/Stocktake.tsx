@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { all, audit, list, localToday, save, saveMany, updateMany } from '../services/data';
+import { invalidateModule } from '../services/query-cache';
 import { useAuth } from '../app/auth';
 import { can, friendlyError } from '../lib/permissions';
 import {
@@ -46,6 +47,7 @@ export default function Stocktake() {
   const [quickScan, setQuickScan] = useState('');
   const quickScanRef = useRef<HTMLInputElement>(null);
   const [filterStatus, setFilterStatus] = useState('');
+  const [page, setPage] = useState(0);
   const [printOpen, setPrintOpen] = useState(false);
   const [finalizeOpen, setFinalizeOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -69,24 +71,64 @@ export default function Stocktake() {
     [sessionsQuery.data, activeSessionId],
   );
 
-  const itemsQuery = useQuery({
-    queryKey: ['stocktake-items', activeSession?.id],
-    enabled: Boolean(activeSession?.id),
+  // Decouple slim asset + master lookups (cached 5 min) from stocktake_items so scanning never re-downloads 2,090 assets!
+  const assetsLookupQuery = useQuery({
+    queryKey: ['stocktake-assets-lookup'],
+    enabled: canView && Boolean(activeSession?.id),
+    staleTime: 300000,
     queryFn: async () => {
-      const [items, assets, locations, sites, departments] = await Promise.all([
-        all('stocktake_items', { filters: { session_id: activeSession!.id } }),
-        all('assets'),
-        all('locations'),
-        all('sites').catch(() => [] as Row[]),
-        all('departments').catch(() => [] as Row[]),
-      ]);
-      const assetMap = Object.fromEntries(assets.map((a) => [a.id, a]));
-      const locMap = Object.fromEntries(locations.map((l) => [l.id, String(l.name)]));
-      const siteMap = Object.fromEntries(sites.map((s) => [s.id, String(s.name)]));
-      const deptMap = Object.fromEntries(departments.map((d) => [d.id, String(d.name)]));
-      return { items, assetMap, locMap, siteMap, deptMap };
+      const assets = await all('assets', {
+        select: 'id,code,name,barcode,asset_tag,serial_number,location_id,status',
+      });
+      return Object.fromEntries(assets.map((a) => [a.id, a]));
     },
   });
+
+  const masterLookupQuery = useQuery({
+    queryKey: ['stocktake-master-lookups'],
+    enabled: canView && Boolean(activeSession?.id),
+    staleTime: 300000,
+    queryFn: async () => {
+      const [locations, sites, departments] = await Promise.all([
+        all('locations', { select: 'id,name' }).catch(() => [] as Row[]),
+        all('sites', { select: 'id,name' }).catch(() => [] as Row[]),
+        all('departments', { select: 'id,name' }).catch(() => [] as Row[]),
+      ]);
+      return {
+        locMap: Object.fromEntries(locations.map((l) => [l.id, String(l.name)])),
+        siteMap: Object.fromEntries(sites.map((s) => [s.id, String(s.name)])),
+        deptMap: Object.fromEntries(departments.map((d) => [d.id, String(d.name)])),
+      };
+    },
+  });
+
+  const sessionItemsQuery = useQuery({
+    queryKey: ['stocktake-items', activeSession?.id],
+    enabled: Boolean(activeSession?.id),
+    queryFn: () => all('stocktake_items', { filters: { session_id: activeSession!.id } }),
+  });
+
+  const itemsQuery = {
+    isLoading: sessionItemsQuery.isLoading || assetsLookupQuery.isLoading,
+    isError: sessionItemsQuery.isError || assetsLookupQuery.isError,
+    refetch: async () => {
+      await Promise.all([
+        sessionItemsQuery.refetch(),
+        assetsLookupQuery.refetch(),
+        masterLookupQuery.refetch(),
+      ]);
+    },
+    data:
+      sessionItemsQuery.data && assetsLookupQuery.data
+        ? {
+            items: sessionItemsQuery.data,
+            assetMap: assetsLookupQuery.data,
+            locMap: masterLookupQuery.data?.locMap ?? {},
+            siteMap: masterLookupQuery.data?.siteMap ?? {},
+            deptMap: masterLookupQuery.data?.deptMap ?? {},
+          }
+        : undefined,
+  };
 
   if (!canView) return <EmptyState text="คุณไม่มีสิทธิ์เข้าถึงระบบตรวจนับทรัพย์สิน" />;
 
@@ -136,7 +178,8 @@ export default function Stocktake() {
       setScopeSite('');
       setScopeDept('');
       setScopeLocation('');
-      void qc.invalidateQueries();
+      setPage(0);
+      await invalidateModule(qc, 'stocktake_sessions');
       toast.success(`สร้างรอบตรวจนับแล้ว (${targetAssets.length} รายการ)`);
     } catch (err) {
       toast.error(friendlyError(err));
@@ -152,18 +195,24 @@ export default function Stocktake() {
   ) {
     setBusy(true);
     try {
-      await save(
+      const scannedAt = new Date().toISOString();
+      const updated = await save(
         'stocktake_items',
         {
           status,
-          scanned_at: new Date().toISOString(),
+          scanned_at: scannedAt,
           scanned_by: user?.id ?? null,
           found_location_id: status === 'Found' ? (item.expected_location_id ?? null) : null,
           ...(notes ? { notes } : {}),
         },
         item.id,
       );
-      void qc.invalidateQueries({ queryKey: ['stocktake-items'] });
+      // Update cached session items directly without refetching 2,090 assets!
+      if (activeSession?.id) {
+        qc.setQueryData<Row[]>(['stocktake-items', activeSession.id], (prev) =>
+          prev ? prev.map((row) => (row.id === item.id ? { ...row, ...updated } : row)) : prev,
+        );
+      }
     } catch (err) {
       toast.error(friendlyError(err));
     } finally {
@@ -212,7 +261,7 @@ export default function Stocktake() {
       }
       setBusy(true);
       try {
-        await save('stocktake_items', {
+        const createdItem = await save('stocktake_items', {
           session_id: activeSession.id,
           asset_id: outsideAsset.id,
           expected_location_id: outsideAsset.location_id ?? null,
@@ -222,7 +271,9 @@ export default function Stocktake() {
           scanned_by: user?.id ?? null,
           notes: 'พบนอกขอบเขตสถานที่ที่กำหนดไว้ในทะเบียน',
         });
-        await qc.invalidateQueries({ queryKey: ['stocktake-items'] });
+        qc.setQueryData<Row[]>(['stocktake-items', activeSession.id], (prev) =>
+          prev ? [createdItem, ...prev] : [createdItem],
+        );
         toast.warning(`พบทรัพย์สินผิดสถานที่: ${outsideAsset.code} · ${outsideAsset.name}`);
         return true;
       } catch (err) {
@@ -253,7 +304,7 @@ export default function Stocktake() {
         activeSession.id,
       );
       setFinalizeOpen(false);
-      void qc.invalidateQueries();
+      await invalidateModule(qc, 'stocktake_sessions');
       toast.success('ปิดรอบตรวจนับทรัพย์สินเรียบร้อยแล้ว');
     } catch (err) {
       toast.error(friendlyError(err));
@@ -303,6 +354,10 @@ export default function Stocktake() {
   };
   const checkedCount = counts.found + counts.misplaced + counts.missing;
   const visibleItems = items.filter((i) => !filterStatus || i.status === filterStatus);
+  const PAGE_SIZE = 50;
+  const totalPages = Math.max(1, Math.ceil(visibleItems.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages - 1);
+  const pageItems = visibleItems.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
 
   return (
     <>
@@ -351,7 +406,10 @@ export default function Stocktake() {
                 <span>เลือกรอบตรวจนับ</span>
                 <select
                   value={activeSession?.id ?? ''}
-                  onChange={(e) => setActiveSessionId(e.target.value)}
+                  onChange={(e) => {
+                    setActiveSessionId(e.target.value);
+                    setPage(0);
+                  }}
                 >
                   {sessionsQuery.data.rows.map((s) => (
                     <option key={s.id} value={s.id}>
@@ -450,7 +508,10 @@ export default function Stocktake() {
                     aria-label="กรองตามผลตรวจนับ"
                     style={{ width: 200 }}
                     value={filterStatus}
-                    onChange={(e) => setFilterStatus(e.target.value)}
+                    onChange={(e) => {
+                      setFilterStatus(e.target.value);
+                      setPage(0);
+                    }}
                   >
                     <option value="">ทุกสถานะ ({counts.total})</option>
                     <option value="Pending">รอตรวจนับ ({counts.pending})</option>
@@ -497,7 +558,7 @@ export default function Stocktake() {
                         </tr>
                       </thead>
                       <tbody>
-                        {visibleItems.map((item) => {
+                        {pageItems.map((item) => {
                           const asset = itemsQuery.data?.assetMap[String(item.asset_id)];
                           return (
                             <tr key={item.id}>
@@ -553,6 +614,32 @@ export default function Stocktake() {
                       </tbody>
                     </table>
                   </div>
+                )}
+                {visibleItems.length > PAGE_SIZE && (
+                  <footer className="pagination">
+                    <span>
+                      หน้า {safePage + 1} จาก {totalPages} · แสดง{' '}
+                      {(safePage * PAGE_SIZE + 1).toLocaleString('th-TH')}–
+                      {Math.min((safePage + 1) * PAGE_SIZE, visibleItems.length).toLocaleString('th-TH')}{' '}
+                      จาก {visibleItems.length.toLocaleString('th-TH')} รายการ
+                    </span>
+                    <div className="actions">
+                      <button
+                        type="button"
+                        disabled={safePage === 0}
+                        onClick={() => setPage(Math.max(0, safePage - 1))}
+                      >
+                        ก่อนหน้า
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safePage + 1 >= totalPages}
+                        onClick={() => setPage(Math.min(totalPages - 1, safePage + 1))}
+                      >
+                        ถัดไป
+                      </button>
+                    </div>
+                  </footer>
                 )}
               </section>
             </>

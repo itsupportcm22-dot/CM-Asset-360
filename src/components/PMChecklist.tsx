@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { CheckCheck, CheckSquare, Save } from 'lucide-react';
 import { toast } from 'sonner';
 import { save } from '../services/data';
+import { invalidateModule } from '../services/query-cache';
 import { friendlyError } from '../lib/permissions';
 import type { Row } from '../types/domain';
 
@@ -95,7 +96,7 @@ export function PMChecklist({
         { checklist_results: JSON.stringify(entries) },
         order.id,
       );
-      void qc.invalidateQueries();
+      await invalidateModule(qc, 'work_orders', order.id);
       toast.success('บันทึกผลการตรวจเช็ก PM แล้ว');
     } catch (e) {
       toast.error(friendlyError(e));

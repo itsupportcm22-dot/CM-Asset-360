@@ -12,6 +12,26 @@ import { ConfirmDialog, Modal } from './ui';
 import { t } from '../lib/locale';
 import { AssetSpecAutofill } from './AssetSpecAutofill';
 
+const NAME_SORTED_REFS = new Set([
+  'companies',
+  'sites',
+  'buildings',
+  'locations',
+  'departments',
+  'asset_categories',
+  'asset_subcategories',
+  'brands',
+  'asset_models',
+  'manufacturers',
+  'maintenance_categories',
+  'units',
+  'vendors',
+  'roles',
+  'employees',
+  'software',
+  'software_licenses',
+]);
+
 export function ReferenceSelect({
   field,
   value,
@@ -37,11 +57,18 @@ export function ReferenceSelect({
     return Object.keys(cleaned).length ? cleaned : undefined;
   }, [filters]);
 
-  const { data, isError } = useQuery({
+  const sortByName = NAME_SORTED_REFS.has(field.ref ?? '');
+  const { data, isError, isFetching } = useQuery({
     queryKey: ['ref', field.ref, debounced, activeFilters],
     queryFn: () =>
-      list(field.ref!, { size: 100, search: debounced, filters: activeFilters, sort: 'created_at' }),
-    staleTime: 60000,
+      list(field.ref!, {
+        size: 100,
+        search: debounced,
+        filters: activeFilters,
+        sort: sortByName ? 'name' : 'created_at',
+        ascending: sortByName,
+      }),
+    staleTime: 120000,
   });
 
   const missingSelected = Boolean(value && data && !data.rows.some((r) => r.id === value));
@@ -58,6 +85,8 @@ export function ReferenceSelect({
       : row.code && row.name
         ? `${row.code} · ${row.name}`
         : String(row.name ?? row.code ?? row.description ?? row.id);
+
+  const isTruncated = Boolean(data && data.count > data.rows.length);
 
   return (
     <div className="reference">
@@ -88,6 +117,15 @@ export function ReferenceSelect({
           </option>
         ))}
       </select>
+      {isFetching && <small className="muted">กำลังค้นหา…</small>}
+      {!isFetching && data && data.rows.length === 0 && (
+        <small className="muted">ไม่พบตัวเลือกที่ตรงกัน</small>
+      )}
+      {!isFetching && isTruncated && data && (
+        <small className="muted">
+          แสดง {data.rows.length} จาก {data.count.toLocaleString('th-TH')} รายการ — พิมพ์ด้านบนเพื่อค้นหาเพิ่มเติม
+        </small>
+      )}
       {isError && <small className="field-error">โหลดตัวเลือกไม่สำเร็จ</small>}
     </div>
   );
@@ -235,7 +273,7 @@ export function RecordForm({
   }
 
   // Auto-populate SLA targets from the `priorities` master table when creating a Work Order.
-  const prioritiesQuery = usePriorities();
+  const prioritiesQuery = usePriorities(module.key === 'work_orders' && !record);
   const watchedPriority = String(watch('priority') ?? '');
   useEffect(() => {
     if (module.key !== 'work_orders' || record || !watchedPriority || !prioritiesQuery.data) return;
@@ -267,11 +305,17 @@ export function RecordForm({
 
   function renderField(field: Field) {
     let selectOptions = field.options;
-    if (module.key === 'assets' && record && field.key === 'status' && selectOptions) {
-      const currentStatus = String(record.status ?? '');
-      selectOptions = selectOptions.filter(
-        (opt) => opt === currentStatus || !forbiddenDirectAssetStatuses.has(opt),
-      );
+    if (field.key === 'status' && selectOptions) {
+      if (module.key === 'assets') {
+        const currentStatus = record ? String(record.status ?? '') : '';
+        selectOptions = selectOptions.filter(
+          (opt) => (record && opt === currentStatus) || !forbiddenDirectAssetStatuses.has(opt),
+        );
+      } else if (!record && module.key === 'maintenance_requests') {
+        selectOptions = selectOptions.filter((opt) => opt === 'New');
+      } else if (!record && module.key === 'work_orders') {
+        selectOptions = selectOptions.filter((opt) => opt === 'Open' || opt === 'Assigned');
+      }
     }
 
     return (
@@ -402,7 +446,7 @@ export function RecordForm({
         )}
         {children}
         <div className="form-actions">
-          <button type="button" onClick={onClose} disabled={busy}>
+          <button type="button" onClick={requestClose} disabled={busy}>
             ยกเลิก
           </button>
           <button className="primary" disabled={busy}>

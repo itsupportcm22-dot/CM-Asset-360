@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Modal } from './ui';
-import { all, save } from '../services/data';
+import { all, save, updateMany } from '../services/data';
 import { friendlyError } from '../lib/permissions';
 import type { Row, Value } from '../types/domain';
 
@@ -24,13 +24,13 @@ export function BulkEditAssetsModal({
 
   const lookups = useQuery({
     queryKey: ['bulk-edit-asset-lookups'],
-    staleTime: 120000,
+    staleTime: 300000,
     queryFn: async () => {
       const [categories, sites, buildings, departments] = await Promise.all([
-        all('asset_categories').catch(() => [] as Row[]),
-        all('sites').catch(() => [] as Row[]),
-        all('buildings').catch(() => [] as Row[]),
-        all('departments').catch(() => [] as Row[]),
+        all('asset_categories', { select: 'id,code,name', sort: 'name', ascending: true }).catch(() => [] as Row[]),
+        all('sites', { select: 'id,code,name,company_id', sort: 'name', ascending: true }).catch(() => [] as Row[]),
+        all('buildings', { select: 'id,code,name,site_id', sort: 'name', ascending: true }).catch(() => [] as Row[]),
+        all('departments', { select: 'id,code,name,site_id', sort: 'name', ascending: true }).catch(() => [] as Row[]),
       ]);
       return { categories, sites, buildings, departments };
     },
@@ -56,7 +56,11 @@ export function BulkEditAssetsModal({
     }
 
     const patch: Record<string, Value | undefined> = {};
-    if (categoryId) patch.category_id = categoryId;
+    if (categoryId) {
+      patch.category_id = categoryId;
+      // Clear stale subcategory so protect_asset_history trigger never rejects mismatched category/subcategory.
+      patch.subcategory_id = null;
+    }
 
     // Derive site & company cleanly so hierarchy trigger always succeeds.
     let resolvedSiteId = siteId;
@@ -93,16 +97,25 @@ export function BulkEditAssetsModal({
     let failed = 0;
     let lastError = '';
 
-    for (let i = 0; i < selectedIds.length; i++) {
+    // Fast batch update (chunks of 100); falls back to per-row save only if a chunk hits a row-specific error (e.g. disposed asset).
+    const CHUNK = 100;
+    for (let start = 0; start < selectedIds.length; start += CHUNK) {
+      const slice = selectedIds.slice(start, start + CHUNK);
       try {
-        await save('assets', patch, selectedIds[i]);
-        success++;
-      } catch (err) {
-        failed++;
-        lastError = friendlyError(err);
-      }
-      if ((i + 1) % 3 === 0 || i + 1 === selectedIds.length) {
-        setProgress({ done: i + 1, total: selectedIds.length });
+        await updateMany('assets', slice, patch);
+        success += slice.length;
+        setProgress({ done: Math.min(start + slice.length, selectedIds.length), total: selectedIds.length });
+      } catch {
+        for (let j = 0; j < slice.length; j++) {
+          try {
+            await save('assets', patch, slice[j]);
+            success++;
+          } catch (err) {
+            failed++;
+            lastError = friendlyError(err);
+          }
+          setProgress({ done: start + j + 1, total: selectedIds.length });
+        }
       }
     }
 

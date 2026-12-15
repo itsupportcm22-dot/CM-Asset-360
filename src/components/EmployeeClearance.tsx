@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { ShieldCheck, AlertTriangle, RotateCcw, KeyRound } from 'lucide-react';
 import { toast } from 'sonner';
 import { remove, rpc, save } from '../services/data';
+import { invalidateModule } from '../services/query-cache';
 import { useAuth } from '../app/auth';
 import { can, friendlyError } from '../lib/permissions';
 import { t } from '../lib/locale';
@@ -135,7 +136,7 @@ export function EmployeeClearance({ employee }: { employee: Row }) {
                 notes: `รับคืนจาก ${employee.name} (Offboarding Clearance)`,
               });
               setReturningAsset(null);
-              void qc.invalidateQueries();
+              await invalidateModule(qc, 'asset_assignments');
               toast.success('รับคืนทรัพย์สินเข้าคลังแล้ว');
             } catch (e) {
               toast.error(friendlyError(e));
@@ -157,7 +158,7 @@ export function EmployeeClearance({ employee }: { employee: Row }) {
             try {
               await remove('license_allocations', revokingLicense.allocation_id);
               setRevokingLicense(null);
-              void qc.invalidateQueries();
+              await invalidateModule(qc, 'license_allocations');
               toast.success('เพิกถอนสิทธิ์ซอฟต์แวร์แล้ว');
             } catch (e) {
               toast.error(friendlyError(e));

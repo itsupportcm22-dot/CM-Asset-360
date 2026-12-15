@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
@@ -22,6 +22,7 @@ import { toast } from 'sonner';
 import type { Module, Row, Value } from '../types/domain';
 import { byKey } from '../lib/modules';
 import { get, list, save, rpc } from '../services/data';
+import { invalidateModule } from '../services/query-cache';
 import { useLabels } from '../services/labels';
 import {
   PageHeader,
@@ -92,7 +93,15 @@ function parseJsonValue(raw: unknown): Record<string, unknown> | null {
 
 const ignoredDiffKeys = new Set(['updated_at', 'updated_by', 'created_at', 'created_by', 'id']);
 
-function AuditDiff({ item, module }: { item: Row; module: Module }) {
+function AuditDiff({
+  item,
+  module,
+  labels,
+}: {
+  item: Row;
+  module: Module;
+  labels: Record<string, Record<string, string>>;
+}) {
   const before = parseJsonValue(item.old_value);
   const after = parseJsonValue(item.new_value);
   const keys = [...new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})])].filter(
@@ -107,6 +116,11 @@ function AuditDiff({ item, module }: { item: Row; module: Module }) {
   if (!changes.length) {
     return <p className="muted">ไม่มีรายละเอียดการเปลี่ยนแปลงฟิลด์</p>;
   }
+
+  const formatDiffVal = (k: string, val: unknown) => {
+    if (val && typeof val === 'string' && labels[k]?.[val]) return labels[k][val];
+    return displayValue(k, val, module.key);
+  };
 
   return (
     <div className="audit-diff">
@@ -124,8 +138,8 @@ function AuditDiff({ item, module }: { item: Row; module: Module }) {
               <td>
                 <strong>{fieldLabel(k, module.fields)}</strong>
               </td>
-              <td className="diff-old">{displayValue(k, before?.[k], module.key)}</td>
-              <td className="diff-new">{displayValue(k, after?.[k], module.key)}</td>
+              <td className="diff-old">{formatDiffVal(k, before?.[k])}</td>
+              <td className="diff-new">{formatDiffVal(k, after?.[k])}</td>
             </tr>
           ))}
         </tbody>
@@ -260,13 +274,29 @@ export default function Detail({
     enabled: can(grants, module.key, 'view'),
   });
   const row = query.data;
-  const labels = useLabels(module, row ? [row] : [], false);
   const history = useQuery({
     queryKey: ['history', module.key, id],
     queryFn: () =>
       list('audit_logs', { filters: { module: module.key, entity_id: id! }, size: 100 }),
     enabled: tab === 'Audit History' && can(grants, 'audit_logs', 'view'),
   });
+  const historyExtraIds = useMemo(() => {
+    const map: Record<string, Set<string>> = {};
+    const refKeys = new Set(module.fields.filter((f) => f.ref).map((f) => f.key));
+    for (const item of history.data?.rows ?? []) {
+      for (const blob of [parseJsonValue(item.old_value), parseJsonValue(item.new_value)]) {
+        if (!blob) continue;
+        for (const [k, v] of Object.entries(blob)) {
+          if (refKeys.has(k) && typeof v === 'string' && v) {
+            if (!map[k]) map[k] = new Set();
+            map[k].add(v);
+          }
+        }
+      }
+    }
+    return Object.fromEntries(Object.entries(map).map(([k, s]) => [k, [...s]]));
+  }, [history.data?.rows, module.fields]);
+  const labels = useLabels(module, row ? [row] : [], false, historyExtraIds);
 
   // Safely open edit dialog for /<module>/:id/edit only when user has permission and record isn't locked.
   useEffect(() => {
@@ -317,7 +347,8 @@ export default function Detail({
         values,
         form.key === module.key && !duplicating ? id : undefined,
       );
-      void qc.invalidateQueries();
+      void invalidateModule(qc, form.key, form.key === module.key ? id : undefined);
+      if (form.key !== module.key) void invalidateModule(qc, module.key, id);
       const wasDuplicate = duplicating;
       setForm(null);
       setDuplicating(false);
@@ -339,7 +370,7 @@ export default function Detail({
     setBusy(true);
     try {
       await save('work_orders', patch, row!.id);
-      void qc.invalidateQueries();
+      void invalidateModule(qc, 'work_orders', row!.id);
       setCompleteOpen(false);
       toast.success(message);
     } catch (e) {
@@ -798,7 +829,12 @@ export default function Detail({
           </section>
           {module.key === 'assets' && (
             <section className="panel padded">
-              <QRLabel asset={row} />
+              <QRLabel
+                asset={row}
+                departmentName={
+                  row.department_id ? (labels.department_id?.[String(row.department_id)] ?? '') : ''
+                }
+              />
               <button
                 type="button"
                 style={{ marginTop: 12, width: '100%' }}
@@ -848,7 +884,7 @@ export default function Detail({
                   <StatusBadge value={item.action} />
                   <time>{formatDate(item.created_at, true)}</time>
                 </div>
-                <AuditDiff item={item} module={module} />
+                <AuditDiff item={item} module={module} labels={labels} />
               </article>
             ))
           )}
@@ -897,6 +933,9 @@ export default function Detail({
                   asset_id: module.key === 'assets' ? row.id : (row.asset_id ?? ''),
                   request_id: module.key === 'maintenance_requests' ? row.id : '',
                   work_order_id: module.key === 'work_orders' ? row.id : '',
+                  ...(module.key === 'maintenance_requests' && form.key === 'work_orders' && row.priority
+                    ? { priority: row.priority }
+                    : {}),
                   kind:
                     form.key === 'inventory_transactions'
                       ? 'Issue'
@@ -1043,7 +1082,7 @@ export default function Detail({
             setBusy(true);
             try {
               await rpc('approve_disposal', { p_id: row.id });
-              void qc.invalidateQueries();
+              void invalidateModule(qc, module.key, row.id);
               setApprove(false);
               toast.success('อนุมัติจำหน่ายแล้ว');
             } catch (e) {
@@ -1064,7 +1103,7 @@ export default function Detail({
             setBusy(true);
             try {
               await rpc('reject_disposal', { p_id: row.id, p_reason: rejectReason });
-              void qc.invalidateQueries();
+              void invalidateModule(qc, module.key, row.id);
               setRejectOpen(false);
               setRejectReason('');
               toast.success('บันทึกว่าไม่อนุมัติแล้ว');
@@ -1103,7 +1142,7 @@ export default function Detail({
                 p_id: row.id,
                 p_notes: woNotes,
               });
-              void qc.invalidateQueries();
+              void invalidateModule(qc, module.key, row.id);
               setWoAction(null);
               setWoNotes('');
               toast.success(woAction === 'verify' ? 'ตรวจรับใบงานแล้ว' : 'ปิดใบงานเรียบร้อยแล้ว');

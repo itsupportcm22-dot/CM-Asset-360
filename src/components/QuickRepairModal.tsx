@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Camera, CheckCircle2, ImagePlus, Trash2, Wrench } from 'lucide-react';
 import { toast } from 'sonner';
 import { all, save } from '../services/data';
+import { invalidateModule } from '../services/query-cache';
 import { isDemo, supabase } from '../lib/supabase';
 import { deleteLocalBlob, putLocalBlob } from '../services/local-store';
 import { useAuth } from '../app/auth';
@@ -47,6 +48,7 @@ export function QuickRepairModal({
   const [categoryId, setCategoryId] = useState('');
   const [issueType, setIssueType] = useState('');
   const [photos, setPhotos] = useState<PreviewPhoto[]>([]);
+  const photoUrlsRef = useRef<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [createdRequest, setCreatedRequest] = useState<{
     row: Row;
@@ -61,10 +63,11 @@ export function QuickRepairModal({
   });
 
   useEffect(() => {
+    const urls = photoUrlsRef.current;
     return () => {
-      for (const p of photos) URL.revokeObjectURL(p.url);
+      for (const u of urls) URL.revokeObjectURL(u);
+      urls.clear();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function addPhotos(fileList: FileList | null) {
@@ -89,10 +92,12 @@ export function QuickRepairModal({
         toast.error(`${file.name}: รองรับเฉพาะไฟล์รูป JPG, PNG หรือ WebP`);
         continue;
       }
+      const url = URL.createObjectURL(file);
+      photoUrlsRef.current.add(url);
       next.push({
         id: uuid(),
         file,
-        url: URL.createObjectURL(file),
+        url,
       });
       remaining--;
     }
@@ -102,7 +107,10 @@ export function QuickRepairModal({
   function removePhoto(photoId: string) {
     setPhotos((prev) => {
       const target = prev.find((p) => p.id === photoId);
-      if (target) URL.revokeObjectURL(target.url);
+      if (target) {
+        URL.revokeObjectURL(target.url);
+        photoUrlsRef.current.delete(target.url);
+      }
       return prev.filter((p) => p.id !== photoId);
     });
   }
@@ -163,7 +171,7 @@ export function QuickRepairModal({
         }
       }
 
-      await qc.invalidateQueries();
+      await invalidateModule(qc, 'maintenance_requests', created.id);
       setCreatedRequest({ row: created, uploadedCount, failedCount });
       if (failedCount > 0) {
         toast.warning(

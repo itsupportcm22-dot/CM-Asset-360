@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Building2, FolderTree, Wrench, Database, ArrowRight, Printer } from 'lucide-react';
 import { modules, byKey, masterKeys } from '../lib/modules';
 import { masterDataSections, reportGroupOrder } from '../lib/navigation';
@@ -62,12 +62,12 @@ export function Reports() {
 
   const refLists = useQuery({
     queryKey: ['report-filter-refs'],
-    staleTime: 60_000,
+    staleTime: 300_000,
     queryFn: async () => {
       const [sites, departments, categories] = await Promise.all([
-        all('sites').catch(() => [] as Row[]),
-        all('departments').catch(() => [] as Row[]),
-        all('asset_categories').catch(() => [] as Row[]),
+        all('sites', { select: 'id,name', sort: 'name', ascending: true }).catch(() => [] as Row[]),
+        all('departments', { select: 'id,name,site_id', sort: 'name', ascending: true }).catch(() => [] as Row[]),
+        all('asset_categories', { select: 'id,name', sort: 'name', ascending: true }).catch(() => [] as Row[]),
       ]);
       return { sites, departments, categories };
     },
@@ -110,6 +110,7 @@ export function Reports() {
   const query = useQuery({
     queryKey: ['report', key, from, to, debouncedSearch, activeFilters],
     enabled: Boolean(activeModule),
+    placeholderData: keepPreviousData,
     queryFn: () =>
       list(key, { from, to, search: debouncedSearch, filters: activeFilters, size: 100 }),
   });
@@ -349,6 +350,7 @@ export function Labels() {
   const [siteFilter, setSiteFilter] = useState('');
   const [deptFilter, setDeptFilter] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
+  const [qrPage, setQrPage] = useState(0);
   const [selectingAll, setSelectingAll] = useState(false);
   const [selectedMap, setSelectedMap] = useState<Record<string, Row>>({});
   const [labelSize, setLabelSize] = useState<LabelSize>('a4');
@@ -364,12 +366,12 @@ export function Labels() {
   const refLists = useQuery({
     queryKey: ['qr-filter-refs'],
     enabled: canView,
-    staleTime: 60_000,
+    staleTime: 300_000,
     queryFn: async () => {
       const [sites, departments, categories] = await Promise.all([
-        all('sites').catch(() => [] as Row[]),
-        all('departments').catch(() => [] as Row[]),
-        all('asset_categories').catch(() => [] as Row[]),
+        all('sites', { select: 'id,name', sort: 'name', ascending: true }).catch(() => [] as Row[]),
+        all('departments', { select: 'id,name,site_id', sort: 'name', ascending: true }).catch(() => [] as Row[]),
+        all('asset_categories', { select: 'id,name', sort: 'name', ascending: true }).catch(() => [] as Row[]),
       ]);
       return {
         sites,
@@ -395,10 +397,19 @@ export function Labels() {
     return f;
   }, [siteFilter, deptFilter, categoryFilter]);
 
+  const QR_PAGE_SIZE = 50;
   const query = useQuery({
-    queryKey: ['qr', debouncedSearch, filters],
+    queryKey: ['qr', debouncedSearch, filters, qrPage],
     enabled: canView,
-    queryFn: () => list('assets', { search: debouncedSearch, filters, size: 100 }),
+    placeholderData: keepPreviousData,
+    queryFn: () =>
+      list('assets', {
+        search: debouncedSearch,
+        filters,
+        page: qrPage,
+        size: QR_PAGE_SIZE,
+        select: 'id,code,name,barcode,serial_number,site_id,department_id',
+      }),
   });
 
   useEffect(() => {
@@ -431,19 +442,24 @@ export function Labels() {
   async function selectAllMatching() {
     setSelectingAll(true);
     try {
-      const rows = await all('assets', { search: debouncedSearch, filters });
-      const capped = rows.slice(0, MAX_QR_BULK_SELECT);
+      const res = await list('assets', {
+        search: debouncedSearch,
+        filters,
+        page: 0,
+        size: MAX_QR_BULK_SELECT,
+        select: 'id,code,name,barcode,serial_number,site_id,department_id',
+      });
       setSelectedMap((prev) => {
         const next = { ...prev };
-        for (const row of capped) next[row.id] = row;
+        for (const row of res.rows) next[row.id] = row;
         return next;
       });
-      if (rows.length > MAX_QR_BULK_SELECT) {
+      if (res.count > MAX_QR_BULK_SELECT) {
         toast.warning(
-          `เลือกสูงสุด ${MAX_QR_BULK_SELECT} รายการต่อครั้ง (พบทั้งหมด ${rows.length.toLocaleString('th-TH')} รายการ) แนะนำกรองตามแผนกเพื่อพิมพ์เป็นชุด`,
+          `เลือกสูงสุด ${MAX_QR_BULK_SELECT} รายการต่อครั้ง (พบทั้งหมด ${res.count.toLocaleString('th-TH')} รายการ) แนะนำกรองตามแผนกเพื่อพิมพ์เป็นชุด`,
         );
       } else {
-        toast.success(`เลือกทรัพย์สินที่ตรงตัวกรองแล้ว ${capped.length.toLocaleString('th-TH')} รายการ`);
+        toast.success(`เลือกทรัพย์สินที่ตรงตัวกรองแล้ว ${res.rows.length.toLocaleString('th-TH')} รายการ`);
       }
     } catch (e) {
       toast.error(friendlyError(e));
@@ -480,7 +496,10 @@ export function Labels() {
             <input
               placeholder="รหัส, ชื่อ, S/N…"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setQrPage(0);
+              }}
             />
           </label>
           <label>
@@ -490,9 +509,10 @@ export function Labels() {
               onChange={(e) => {
                 const nextSite = e.target.value;
                 setSiteFilter(nextSite);
+                setQrPage(0);
                 if (nextSite && deptFilter) {
                   const dept = refLists.data?.departments.find((d) => d.id === deptFilter);
-                  if (dept && String(dept.site_id ?? '') !== nextSite) setDeptFilter('');
+                  if (dept?.site_id && String(dept.site_id) !== nextSite) setDeptFilter('');
                 }
               }}
             >
@@ -506,7 +526,13 @@ export function Labels() {
           </label>
           <label>
             <span>แผนก</span>
-            <select value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)}>
+            <select
+              value={deptFilter}
+              onChange={(e) => {
+                setDeptFilter(e.target.value);
+                setQrPage(0);
+              }}
+            >
               <option value="">ทุกแผนก</option>
               {visibleDepartments.map((d) => (
                 <option key={d.id} value={d.id}>
@@ -517,7 +543,13 @@ export function Labels() {
           </label>
           <label>
             <span>หมวดหมู่</span>
-            <select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)}>
+            <select
+              value={categoryFilter}
+              onChange={(e) => {
+                setCategoryFilter(e.target.value);
+                setQrPage(0);
+              }}
+            >
               <option value="">ทุกหมวดหมู่</option>
               {(refLists.data?.categories ?? []).map((c) => (
                 <option key={c.id} value={c.id}>
@@ -544,9 +576,10 @@ export function Labels() {
           </label>
         </div>
         <p className="muted" style={{ marginTop: 8 }}>
-          พบทั้งหมด {totalMatched.toLocaleString('th-TH')} รายการ (แสดงตัวอย่างสูงสุด 100 แถว) ·
-          เลือกไว้แล้ว {selectedList.length.toLocaleString('th-TH')} รายการ
-          (รายการที่เลือกจะยังคงอยู่เมื่อเปลี่ยนตัวกรอง)
+          พบทั้งหมด {totalMatched.toLocaleString('th-TH')} รายการ (หน้า {qrPage + 1} จาก{' '}
+          {Math.max(1, Math.ceil(totalMatched / QR_PAGE_SIZE))}) · เลือกไว้แล้ว{' '}
+          {selectedList.length.toLocaleString('th-TH')} รายการ
+          (รายการที่เลือกจะยังคงอยู่เมื่อเปลี่ยนตัวกรองหรือเปลี่ยนหน้า)
         </p>
         <div className="actions" style={{ marginBottom: 12, flexWrap: 'wrap' }}>
           <button
@@ -582,6 +615,7 @@ export function Labels() {
                 setCategoryFilter('');
                 setSearch('');
                 setDebouncedSearch('');
+                setQrPage(0);
               }}
             >
               ล้างตัวกรอง
@@ -628,6 +662,29 @@ export function Labels() {
             );
           })
         )}
+        {totalMatched > QR_PAGE_SIZE && (
+          <footer className="pagination" style={{ paddingTop: 12 }}>
+            <span>
+              หน้า {qrPage + 1} จาก {Math.max(1, Math.ceil(totalMatched / QR_PAGE_SIZE))}
+            </span>
+            <div className="actions">
+              <button
+                type="button"
+                disabled={qrPage === 0}
+                onClick={() => setQrPage((p) => Math.max(0, p - 1))}
+              >
+                ก่อนหน้า
+              </button>
+              <button
+                type="button"
+                disabled={(qrPage + 1) * QR_PAGE_SIZE >= totalMatched}
+                onClick={() => setQrPage((p) => p + 1)}
+              >
+                ถัดไป
+              </button>
+            </div>
+          </footer>
+        )}
       </section>
       <div className={'label-grid label-grid-' + labelSize}>
         {selectedList.map((r) => (
@@ -637,6 +694,9 @@ export function Labels() {
             size={labelSize}
             showBarcode={showBarcode}
             companyName={settings.data?.companyName}
+            departmentName={
+              r.department_id ? (refLists.data?.deptMap[String(r.department_id)] ?? '') : ''
+            }
           />
         ))}
       </div>

@@ -51,9 +51,10 @@ export function AssetSpecAutofill({
   // Method 4 (JSON File / Paste)
   const [jsonText, setJsonText] = useState('');
 
-  // Check whether the local/LAN Node scanner API is reachable on this origin.
+  // Check whether the local/LAN Node scanner API is reachable on this origin (lazy until expanded).
   const apiProbe = useQuery({
     queryKey: ['lan-interfaces-probe'],
+    enabled: expanded,
     retry: false,
     staleTime: 300000,
     queryFn: async () => {
@@ -64,15 +65,16 @@ export function AssetSpecAutofill({
     },
   });
 
-  // Load master lookups (Categories / Brands / Models) so pulled specs auto-match dropdowns.
+  // Load master lookups (Categories / Brands / Models) lazily only when expanded.
   const lookupsQuery = useQuery({
     queryKey: ['asset-autofill-lookups'],
-    staleTime: 120000,
+    enabled: expanded,
+    staleTime: 300000,
     queryFn: async () => {
       const [categories, brands, models] = await Promise.all([
-        all('asset_categories').catch(() => [] as Row[]),
-        all('brands').catch(() => [] as Row[]),
-        all('asset_models').catch(() => [] as Row[]),
+        all('asset_categories', { select: 'id,code,name' }).catch(() => [] as Row[]),
+        all('brands', { select: 'id,code,name' }).catch(() => [] as Row[]),
+        all('asset_models', { select: 'id,code,name,brand_id' }).catch(() => [] as Row[]),
       ]);
       return { categories, brands, models };
     },

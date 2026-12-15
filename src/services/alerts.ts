@@ -1,10 +1,22 @@
 import { useQuery } from '@tanstack/react-query';
 import { addDays, format } from 'date-fns';
-import { list, localToday, rpc, save } from './data';
+import { list, localToday, rpc, save, saveMany } from './data';
 import { demoUser } from './demo';
 import { isDemo } from '../lib/supabase';
 import { loadLocal } from './local-store';
-import type { Row } from '../types/domain';
+import type { Row, Value } from '../types/domain';
+
+const ALERT_PRIO: Record<string, number> = {
+  'SLA breached': 1,
+  'PM overdue': 2,
+  'SLA near breach': 3,
+  'Low stock': 4,
+  'Work Order assigned': 5,
+  'PM due': 6,
+  'Contract expiring': 7,
+  'License expiring': 8,
+  'Warranty expiring': 9,
+};
 
 export async function readAlert(id: string) {
   if (!isDemo) return rpc('read_alert', { p_key: id });
@@ -13,9 +25,21 @@ export async function readAlert(id: string) {
 }
 
 export async function readAllAlerts(ids: string[]) {
-  for (const id of ids) {
-    await readAlert(id);
+  const unique = [...new Set(ids.filter(Boolean))];
+  if (!unique.length) return;
+  if (!isDemo) {
+    // Single bulk RPC call (chunks of 500 if ever larger) instead of N+1 sequential calls!
+    for (let i = 0; i < unique.length; i += 500) {
+      await rpc('read_alerts', { p_keys: unique.slice(i, i + 500) as unknown as Value });
+    }
+    return;
   }
+  const tables = (await loadLocal()).tables;
+  const existing = new Set((tables.notifications ?? []).map((n) => String(n.dedupe_key ?? '')));
+  const toInsert = unique
+    .filter((id) => !existing.has(id))
+    .map((id) => ({ name: 'อ่านแล้ว', dedupe_key: id, is_read: true }));
+  if (toInsert.length) await saveMany('notifications', toInsert);
 }
 
 function settingInt(settings: Row[], name: string, fallback: number): number {
@@ -27,10 +51,10 @@ function settingInt(settings: Row[], name: string, fallback: number): number {
 export function useAlerts() {
   return useQuery({
     queryKey: ['alerts'],
+    staleTime: 60000,
     refetchInterval: 60000,
     queryFn: async (): Promise<Row[]> => {
       if (!isDemo) return (await rpc('alerts')) as Row[];
-      // Single IndexedDB read instead of 7 parallel full-snapshot reads!
       const tables = (await loadLocal()).tables;
       const settings = tables.system_settings ?? [];
       const warrantyDays = settingInt(settings, 'warranty_warning_days', 30);
@@ -40,7 +64,12 @@ export function useAlerts() {
       const pmSoon = format(addDays(new Date(), 7), 'yyyy-MM-dd');
       const warrantySoon = format(addDays(new Date(), warrantyDays), 'yyyy-MM-dd');
       const licenseSoon = format(addDays(new Date(), licenseDays), 'yyyy-MM-dd');
-      const receipts = tables.notifications ?? [];
+      const readSet = new Set(
+        (tables.notifications ?? [])
+          .filter((n) => Boolean(n.is_read) && n.dedupe_key)
+          .map((n) => String(n.dedupe_key)),
+      );
+      const assetById = new Map((tables.assets ?? []).map((a) => [a.id, a]));
 
       const warrantyAlerts: Row[] = [
         ...(tables.assets ?? [])
@@ -53,6 +82,7 @@ export function useAlerts() {
           .map((r) => ({
             ...r,
             id: 'warranty:assets:' + r.id,
+            name: r.code && r.name ? `${r.code} · ${r.name}` : (r.name ?? r.code),
             kind: 'Warranty expiring',
             link: '/assets/' + r.id,
           })),
@@ -62,11 +92,14 @@ export function useAlerts() {
               w.end_date && String(w.end_date) >= today && String(w.end_date) <= warrantySoon,
           )
           .map((w) => {
-            const asset = (tables.assets ?? []).find((a) => a.id === w.asset_id);
+            const asset = assetById.get(String(w.asset_id ?? ''));
             return {
               ...w,
               id: 'warranty:warranties:' + w.id,
-              name: asset?.name ?? asset?.code ?? w.provider ?? 'การรับประกันเพิ่มเติม',
+              name:
+                asset?.code && asset?.name
+                  ? `${asset.code} · ${asset.name}`
+                  : (asset?.name ?? asset?.code ?? w.provider ?? 'การรับประกันเพิ่มเติม'),
               kind: 'Warranty expiring',
               link: '/warranty/' + w.id,
             };
@@ -74,7 +107,7 @@ export function useAlerts() {
       ];
 
       const nowMs = Date.now();
-      return [
+      const combined: Row[] = [
         ...(tables.spare_parts ?? [])
           .filter((r) => Number(r.quantity) <= Number(r.minimum_quantity))
           .map((r) => ({
@@ -153,9 +186,17 @@ export function useAlerts() {
             kind: 'Work Order assigned',
             link: '/maintenance/work-orders/' + r.id,
           })),
-      ].map((r) => ({
+      ];
+
+      combined.sort(
+        (a, b) =>
+          (ALERT_PRIO[String(a.kind)] ?? 99) - (ALERT_PRIO[String(b.kind)] ?? 99) ||
+          a.id.localeCompare(b.id),
+      );
+
+      return combined.slice(0, 500).map((r) => ({
         ...r,
-        is_read: receipts.some((n) => n.dedupe_key === r.id && n.is_read),
+        is_read: readSet.has(r.id),
       }));
     },
   });

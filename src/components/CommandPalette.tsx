@@ -26,6 +26,7 @@ import { isDemo } from '../lib/supabase';
 import { list } from '../services/data';
 import { useAuth } from '../app/auth';
 import { THEME_PRESETS, useAppearance } from '../app/color-theme';
+import type { Row } from '../types/domain';
 
 type CommandItem = {
   id: string;
@@ -62,8 +63,18 @@ export function CommandPalette({
     setDebounced('');
     setActiveIdx(0);
     const frame = requestAnimationFrame(() => inputRef.current?.focus());
-    return () => cancelAnimationFrame(frame);
-  }, [open]);
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onGlobalKey);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener('keydown', onGlobalKey);
+    };
+  }, [open, onClose]);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebounced(query.trim()), 200);
@@ -87,12 +98,38 @@ export function CommandPalette({
         'contracts',
         'pm_plans',
       ].filter((k) => can(grants, k, 'view'));
-      return Promise.all(
+      const selectMap: Record<string, string> = {
+        assets: 'id,code,name,serial_number,ip_address,hostname',
+        employees: 'id,code,name,email',
+        departments: 'id,code,name',
+        vendors: 'id,code,name',
+        work_orders: 'id,code,status,priority',
+        maintenance_requests: 'id,code,description,status,priority',
+        spare_parts: 'id,code,name',
+        software: 'id,name,publisher',
+        software_licenses: 'id,name,license_reference',
+        contracts: 'id,code,name',
+        pm_plans: 'id,name,next_maintenance',
+      };
+      const settled = await Promise.allSettled(
         keys.map(async (key) => ({
           key,
-          rows: (await list(key, { search: debounced, size: 4 })).rows,
+          rows: (
+            await list(key, {
+              search: debounced,
+              size: 4,
+              select: selectMap[key] ?? 'id,code,name',
+              skipCount: true,
+            })
+          ).rows,
         })),
       );
+      return settled
+        .filter(
+          (r): r is PromiseFulfilledResult<{ key: string; rows: Row[] }> =>
+            r.status === 'fulfilled',
+        )
+        .map((r) => r.value);
     },
   });
 

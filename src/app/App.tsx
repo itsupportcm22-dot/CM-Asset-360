@@ -36,11 +36,24 @@ function Protected() {
 
 export default function App() {
   return (
-    <Suspense fallback={<LoadingSkeleton />}>
-      <Routes>
-        <Route path="/login" element={<Login />} />
-        <Route path="/reset-password" element={<Login />} />
-        <Route element={<Protected />}>
+    <Routes>
+      <Route
+        path="/login"
+        element={
+          <Suspense fallback={<LoadingSkeleton />}>
+            <Login />
+          </Suspense>
+        }
+      />
+      <Route
+        path="/reset-password"
+        element={
+          <Suspense fallback={<LoadingSkeleton />}>
+            <Login />
+          </Suspense>
+        }
+      />
+      <Route element={<Protected />}>
           <Route index element={<Navigate to="/dashboard" replace />} />
           <Route path="/dashboard" element={<Dashboard />} />
           {modules.map((m) => (
@@ -110,6 +123,5 @@ export default function App() {
           />
         </Route>
       </Routes>
-    </Suspense>
   );
 }

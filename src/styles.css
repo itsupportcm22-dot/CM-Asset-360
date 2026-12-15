@@ -4592,6 +4592,17 @@ tr.discovery-group-row:hover td {
 .panel > .table-scroll tbody tr:hover td.col-actions {
   background: var(--soft-bg);
 }
+@media (max-width: 800px) {
+  .panel > .table-scroll th.col-actions,
+  .panel > .table-scroll td.col-actions {
+    position: static;
+    box-shadow: none;
+  }
+}
+.table-scroll.is-loading-page {
+  opacity: 0.6;
+  transition: opacity 140ms ease;
+}
 
 /* Quick View Slide-over Drawer */
 .drawer-backdrop {

@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { Upload, Download, Sparkles, FileSpreadsheet } from 'lucide-react';
+import { Upload, Download, Sparkles, FileSpreadsheet, Square } from 'lucide-react';
 import { toast } from 'sonner';
 import { PageHeader, EmptyState, StatusBadge } from '../components/ui';
 import { byKey } from '../lib/modules';
 import { schemaFor } from '../lib/validation';
-import { all, save } from '../services/data';
+import { all, save, saveMany } from '../services/data';
+import { invalidateModule } from '../services/query-cache';
 import { friendlyError, can } from '../lib/permissions';
 import { useAuth } from '../app/auth';
 import type { Row, Value } from '../types/domain';
@@ -14,13 +15,14 @@ import { fieldLabel, localizeExportRows, storedOption } from '../lib/locale';
 import {
   IMPORTABLE_MODULES,
   MODULE_IMPORT_HINTS,
+  buildRefIndex,
   buildSmartMapping,
   buildTemplateSheets,
   isImportableModule,
   normalizeBooleanInput,
   normalizeDateInput,
   normalizeNumberInput,
-  resolveRefId,
+  resolveRefIdFromIndex,
   type ImportableModuleKey,
 } from '../lib/import-config';
 
@@ -32,6 +34,7 @@ type ImportRow = {
   note?: string;
   pendingSoftwareName?: string;
   existingId?: string;
+  existingRow?: Row;
   updateKeys?: string[];
   state: 'pending' | 'valid' | 'invalid' | 'imported' | 'failed';
   message?: string;
@@ -83,6 +86,8 @@ export default function Import() {
   const [validated, setValidated] = useState<ImportRow[]>([]);
   const [previewFilter, setPreviewFilter] = useState<PreviewFilter>('all');
   const [busy, setBusy] = useState(false);
+  const [running, setRunning] = useState(false);
+  const cancelRef = useRef(false);
   const [progress, setProgress] = useState({ done: 0, total: 0 });
   const [result, setResult] = useState('');
   const [previewPage, setPreviewPage] = useState(0);
@@ -146,8 +151,7 @@ export default function Import() {
     (moduleKey === 'software_licenses' || moduleKey === 'software_installations') &&
     can(grants, 'software', 'create');
   const supportsUpdateByCode =
-    (moduleKey === 'assets' && can(grants, 'assets', 'update')) ||
-    (moduleKey === 'departments' && can(grants, 'departments', 'update'));
+    fields.some((f) => f.key === 'code') && can(grants, moduleKey, 'update');
 
   function selectModule(nextKey: ImportableModuleKey) {
     setModuleKey(nextKey);
@@ -228,24 +232,65 @@ export default function Import() {
     setPreviewPage(0);
     setPreviewFilter('all');
     try {
-      // Pre-load all master lookup tables so Excel can contain names, codes, hostnames, emails, or UUIDs.
-      const refFields = fields.filter((f) => f.ref);
-      const uniqueRefs = [...new Set(refFields.map((f) => f.ref!))];
+      // Pre-load ONLY mapped master lookup tables (plus sites if assets department_id is mapped for site/company derivation).
+      const mappedRefFields = fields.filter((f) => f.ref && Boolean(mapping[f.key]));
+      const uniqueRefs = new Set<string>(mappedRefFields.map((f) => f.ref!));
+      if (moduleKey === 'assets' && (mapping.department_id || mapping.site_id)) {
+        uniqueRefs.add('sites');
+      }
       const lookupByRef: Record<string, Row[]> = {};
+      const indexByRef: Record<string, Map<string, string>> = {};
       await Promise.all(
-        uniqueRefs.map(async (ref) => {
+        [...uniqueRefs].map(async (ref) => {
           try {
-            lookupByRef[ref] = await all(ref);
+            const select =
+              ref === 'assets'
+                ? 'id,code,name,serial_number,hostname'
+                : ref === 'departments'
+                  ? 'id,code,name,site_id'
+                  : ref === 'sites'
+                    ? 'id,code,name,company_id'
+                    : ref === 'employees'
+                      ? 'id,code,name,email'
+                      : ref === 'software_licenses'
+                        ? 'id,name,license_reference'
+                        : 'id,code,name';
+            const rowsFetched = await all(ref, { select });
+            lookupByRef[ref] = rowsFetched;
+            indexByRef[ref] = buildRefIndex(rowsFetched);
           } catch {
             lookupByRef[ref] = [];
+            indexByRef[ref] = new Map();
           }
         }),
       );
 
+      // Build per-site department indexes for fast disambiguation on asset imports.
+      const deptIndexBySite = new Map<string, Map<string, string>>();
+      if (moduleKey === 'assets' && lookupByRef.departments?.length) {
+        const grouped = new Map<string, Row[]>();
+        for (const d of lookupByRef.departments) {
+          if (!d.site_id) continue;
+          const sid = String(d.site_id);
+          const listForSite = grouped.get(sid) ?? [];
+          listForSite.push(d);
+          grouped.set(sid, listForSite);
+        }
+        for (const [sid, listForSite] of grouped.entries()) {
+          deptIndexBySite.set(sid, buildRefIndex(listForSite));
+        }
+      }
+      const deptById = new Map((lookupByRef.departments ?? []).map((d) => [d.id, d]));
+      const siteById = new Map((lookupByRef.sites ?? []).map((s) => [s.id, s]));
+
       const existingByCode = new Map<string, Row>();
       if (supportsUpdateByCode && updateExistingByCode) {
         try {
-          const existingRows = await all(moduleKey);
+          const select =
+            moduleKey === 'assets'
+              ? 'id,code,name,status,site_id,category_id,brand_id'
+              : 'id,code,name';
+          const existingRows = await all(moduleKey, { select });
           for (const item of existingRows) {
             const c = String(item.code ?? '').trim().toLowerCase();
             if (c) existingByCode.set(c, item);
@@ -286,23 +331,18 @@ export default function Import() {
             if (isMapped && rawStr !== '') providedKeys.add(f.key);
 
             if (f.ref) {
-              // When matching department_id on assets with a resolved site_id, prefer departments in that site.
-              let candidates = lookupByRef[f.ref] ?? [];
-              if (
-                moduleKey === 'assets' &&
-                f.key === 'department_id' &&
-                values.site_id &&
-                candidates.length
-              ) {
-                const sameSite = candidates.filter(
-                  (c) => String(c.site_id ?? '') === String(values.site_id),
-                );
-                if (sameSite.length) {
-                  const siteMatch = resolveRefId(rawVal, sameSite);
-                  if (siteMatch !== null) candidates = sameSite;
-                }
+              if (!isMapped || !rawStr) {
+                values[f.key] = '';
+                continue;
               }
-              const resolved = resolveRefId(rawVal, candidates);
+              let resolved: string | null = null;
+              if (moduleKey === 'assets' && f.key === 'department_id' && values.site_id) {
+                const siteIdx = deptIndexBySite.get(String(values.site_id));
+                if (siteIdx) resolved = resolveRefIdFromIndex(rawVal, siteIdx);
+              }
+              if (resolved === null) {
+                resolved = resolveRefIdFromIndex(rawVal, indexByRef[f.ref] ?? new Map());
+              }
               if (resolved === null) {
                 if (f.ref === 'software' && supportsAutoSoftware && autoCreateSoftware && rawStr) {
                   pendingSoftwareName = rawStr;
@@ -329,14 +369,14 @@ export default function Import() {
           // Auto-derive site_id and company_id on assets when department_id or site_id is provided.
           if (moduleKey === 'assets') {
             if (!values.site_id && values.department_id) {
-              const dept = (lookupByRef.departments ?? []).find((d) => d.id === values.department_id);
+              const dept = deptById.get(String(values.department_id));
               if (dept?.site_id) {
                 values.site_id = String(dept.site_id);
                 if (providedKeys.has('department_id')) providedKeys.add('site_id');
               }
             }
             if (!values.company_id && values.site_id) {
-              const site = (lookupByRef.sites ?? []).find((s) => s.id === values.site_id);
+              const site = siteById.get(String(values.site_id));
               if (site?.company_id) {
                 values.company_id = String(site.company_id);
                 if (providedKeys.has('site_id')) providedKeys.add('company_id');
@@ -397,6 +437,7 @@ export default function Import() {
             note,
             pendingSoftwareName,
             existingId,
+            existingRow: matchedExisting,
             updateKeys: existingId ? [...providedKeys] : undefined,
             state: errors.length ? 'invalid' : 'valid',
           };
@@ -411,61 +452,81 @@ export default function Import() {
 
   async function run() {
     setBusy(true);
+    setRunning(true);
+    cancelRef.current = false;
     let success = 0;
     let updated = 0;
     let failed = 0;
     let createdSoftwareCount = 0;
-    const validTargets = validated.filter((r) => r.state === 'valid');
+    const next = validated.map((r) => ({ ...r }));
+    const validTargets = next.filter((r) => r.state === 'valid');
     setProgress({ done: 0, total: validTargets.length });
 
     // Cache newly created software rows by lowercase name so duplicate names share one software ID.
     const createdSoftwareIds = new Map<string, string>();
-    const next = validated.map((r) => ({ ...r }));
     let processed = 0;
 
-    for (const row of next.filter((r) => r.state === 'valid')) {
+    // Split into pure inserts (batchable via saveMany!) vs updates / auto-software rows.
+    const updateRows = validTargets.filter((r) => Boolean(r.existingId && r.updateKeys));
+    const autoSwRows = validTargets.filter((r) => !r.existingId && Boolean(r.pendingSoftwareName));
+    const pureInsertRows = validTargets.filter((r) => !r.existingId && !r.pendingSoftwareName);
+
+    // 1. Fast batched inserts (100 rows per request; falls back to per-row only if a batch fails)
+    const INSERT_CHUNK = 100;
+    for (let i = 0; i < pureInsertRows.length; i += INSERT_CHUNK) {
+      if (cancelRef.current) break;
+      const chunk = pureInsertRows.slice(i, i + INSERT_CHUNK);
       try {
-        if (row.existingId && row.updateKeys) {
-          const patch: Record<string, Value | undefined> = {};
-          for (const key of row.updateKeys) {
-            if (key === 'code') continue;
-            patch[key] = row.values[key];
-          }
-          if (moduleKey === 'assets' && patch.site_id && !patch.building_id) {
-            patch.building_id = null;
-            patch.location_id = null;
-          }
-          if (Object.keys(patch).length === 0) {
-            success++;
-            row.state = 'imported';
-            row.message = 'ไม่มีข้อมูลเปลี่ยนแปลง';
-          } else {
-            await save(moduleKey, patch, row.existingId);
-            success++;
-            updated++;
-            row.state = 'imported';
-            row.message = 'อัปเดตข้อมูลเดิมสำเร็จ';
-          }
-        } else {
-          const payload: Record<string, Value | undefined> = { ...row.values };
-          if (row.pendingSoftwareName) {
-            const swKey = row.pendingSoftwareName.trim().toLowerCase();
-            let swId = createdSoftwareIds.get(swKey);
-            if (!swId) {
-              const createdSw = await save('software', { name: row.pendingSoftwareName.trim() });
-              swId = createdSw.id;
-              createdSoftwareIds.set(swKey, swId);
-              createdSoftwareCount++;
-            }
-            payload.software_id = swId;
-          }
-          await save(moduleKey, payload);
+        await saveMany(
+          moduleKey,
+          chunk.map((r) => ({ ...r.values })),
+        );
+        for (const r of chunk) {
           success++;
-          row.state = 'imported';
-          row.message = row.pendingSoftwareName
-            ? `นำเข้าสำเร็จ (เชื่อมซอฟต์แวร์ "${row.pendingSoftwareName}")`
-            : 'นำเข้าสำเร็จ';
+          r.state = 'imported';
+          r.message = 'นำเข้าสำเร็จ';
         }
+        processed += chunk.length;
+        setProgress({ done: processed, total: validTargets.length });
+      } catch {
+        for (const r of chunk) {
+          if (cancelRef.current) break;
+          try {
+            await save(moduleKey, { ...r.values });
+            success++;
+            r.state = 'imported';
+            r.message = 'นำเข้าสำเร็จ';
+          } catch (e) {
+            failed++;
+            r.state = 'failed';
+            r.message = friendlyError(e);
+          }
+          processed++;
+          if (processed % 5 === 0 || processed === validTargets.length) {
+            setProgress({ done: processed, total: validTargets.length });
+          }
+        }
+      }
+    }
+
+    // 2. Rows that auto-create software records (sequential to deduplicate software names cleanly)
+    for (const row of autoSwRows) {
+      if (cancelRef.current) break;
+      try {
+        const payload: Record<string, Value | undefined> = { ...row.values };
+        const swKey = row.pendingSoftwareName!.trim().toLowerCase();
+        let swId = createdSoftwareIds.get(swKey);
+        if (!swId) {
+          const createdSw = await save('software', { name: row.pendingSoftwareName!.trim() });
+          swId = createdSw.id;
+          createdSoftwareIds.set(swKey, swId);
+          createdSoftwareCount++;
+        }
+        payload.software_id = swId;
+        await save(moduleKey, payload);
+        success++;
+        row.state = 'imported';
+        row.message = `นำเข้าสำเร็จ (เชื่อมซอฟต์แวร์ "${row.pendingSoftwareName}")`;
       } catch (e) {
         failed++;
         row.state = 'failed';
@@ -476,13 +537,76 @@ export default function Import() {
         setProgress({ done: processed, total: validTargets.length });
       }
     }
+
+    // 3. Updates by code — bounded concurrency (6 at a time) + clear stale hierarchy child links safely
+    const UPDATE_CONCURRENCY = 6;
+    for (let i = 0; i < updateRows.length; i += UPDATE_CONCURRENCY) {
+      if (cancelRef.current) break;
+      const batch = updateRows.slice(i, i + UPDATE_CONCURRENCY);
+      await Promise.all(
+        batch.map(async (row) => {
+          try {
+            const patch: Record<string, Value | undefined> = {};
+            for (const key of row.updateKeys!) {
+              if (key === 'code') continue;
+              patch[key] = row.values[key];
+            }
+            if (moduleKey === 'assets') {
+              // Only clear building/location if site_id actually changed and no new building_id was mapped.
+              const siteChanged =
+                Boolean(patch.site_id) &&
+                String(patch.site_id) !== String(row.existingRow?.site_id ?? '');
+              if (siteChanged && !patch.building_id) {
+                patch.building_id = null;
+                patch.location_id = null;
+              }
+              // Clear mismatched subcategory/model when category/brand changes without specifying child.
+              const catChanged =
+                Boolean(patch.category_id) &&
+                String(patch.category_id) !== String(row.existingRow?.category_id ?? '');
+              if (catChanged && !patch.subcategory_id) {
+                patch.subcategory_id = null;
+              }
+              const brandChanged =
+                Boolean(patch.brand_id) &&
+                String(patch.brand_id) !== String(row.existingRow?.brand_id ?? '');
+              if (brandChanged && !patch.model_id) {
+                patch.model_id = null;
+              }
+            }
+            if (Object.keys(patch).length === 0) {
+              success++;
+              row.state = 'imported';
+              row.message = 'ไม่มีข้อมูลเปลี่ยนแปลง';
+            } else {
+              await save(moduleKey, patch, row.existingId);
+              success++;
+              updated++;
+              row.state = 'imported';
+              row.message = 'อัปเดตข้อมูลเดิมสำเร็จ';
+            }
+          } catch (e) {
+            failed++;
+            row.state = 'failed';
+            row.message = friendlyError(e);
+          } finally {
+            processed++;
+          }
+        }),
+      );
+      setProgress({ done: processed, total: validTargets.length });
+    }
+
     setValidated(next);
     const updateNote = updated ? ` (อัปเดตเดิม ${updated} แถว)` : '';
     const swNote = createdSoftwareCount ? ` · สร้างซอฟต์แวร์ใหม่อัตโนมัติ ${createdSoftwareCount} รายการ` : '';
+    const cancelNote = cancelRef.current ? ' (หยุดกลางคันโดยผู้ใช้)' : '';
     setResult(
-      `นำเข้าสำเร็จ ${success} แถว${updateNote} · ไม่สำเร็จ ${failed} แถว · ข้าม ${next.length - success - failed} แถว${swNote} — ตรวจสอบผลแต่ละแถวด้านล่าง`,
+      `นำเข้าสำเร็จ ${success} แถว${updateNote} · ไม่สำเร็จ ${failed} แถว · ข้าม ${next.length - success - failed} แถว${swNote}${cancelNote} — ตรวจสอบผลแต่ละแถวด้านล่าง`,
     );
-    void qc.invalidateQueries();
+    await invalidateModule(qc, moduleKey);
+    if (createdSoftwareCount > 0) await invalidateModule(qc, 'software');
+    setRunning(false);
     setBusy(false);
   }
 
@@ -609,9 +733,9 @@ export default function Import() {
             />
             <Sparkles size={15} />
             <span>
-              {moduleKey === 'departments'
-                ? 'อัปเดตชื่อแผนกเดิมหากพบรหัสแผนกซ้ำในระบบ (หากไม่พบจะเพิ่มแผนกใหม่ให้อัตโนมัติ)'
-                : 'อัปเดตข้อมูลทรัพย์สินเดิมหากพบรหัสทรัพย์สินซ้ำในระบบ (เติมหมวดหมู่ / สาขา / แผนก ทีละหลายรายการจาก Excel ได้โดยไม่ทับช่องที่เว้นว่าง)'}
+              {moduleKey === 'assets'
+                ? 'อัปเดตข้อมูลทรัพย์สินเดิมหากพบรหัสทรัพย์สินซ้ำในระบบ (เติมหมวดหมู่ / สาขา / แผนก ทีละหลายรายการจาก Excel ได้โดยไม่ทับช่องที่เว้นว่าง)'
+                : `อัปเดตข้อมูล${activeModule.singular}เดิมหากพบรหัสซ้ำในระบบ (หากไม่พบจะเพิ่มรายการใหม่ให้อัตโนมัติ)`}
             </span>
           </label>
         )}
@@ -739,6 +863,18 @@ export default function Import() {
               <button type="button" onClick={() => void validate()} disabled={busy}>
                 ตรวจสอบ {rows.length} แถว
               </button>
+              {running && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelRef.current = true;
+                    toast.info('กำลังหยุดการนำเข้าหลังจบชุดปัจจุบัน…');
+                  }}
+                >
+                  <Square size={14} />
+                  หยุดนำเข้า
+                </button>
+              )}
               <button
                 type="button"
                 className="primary"

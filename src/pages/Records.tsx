@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Plus,
@@ -24,7 +24,9 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Module, Row, Value } from '../types/domain';
-import { list, save, saveLocalUser, remove, all, audit, localToday, getMany } from '../services/data';
+import { list, save, saveLocalUser, remove, removeMany, all, audit, localToday, getMany } from '../services/data';
+import { invalidateModule } from '../services/query-cache';
+import { masterKeys } from '../lib/modules';
 import { can, friendlyError } from '../lib/permissions';
 import { useAuth } from '../app/auth';
 import {
@@ -222,6 +224,10 @@ export default function Records({
     id?: string;
   } | null>(null);
   const [deleting, setDeleting] = useState<Row | null>(null);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [pageJump, setPageJump] = useState('');
+  const tableScrollRef = useRef<HTMLDivElement>(null);
   const [exporting, setExporting] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
   const [printOpen, setPrintOpen] = useState(false);
@@ -240,6 +246,9 @@ export default function Records({
 
   // Keep state synchronized when navigating via Browser Back/Forward or incoming filter links.
   const currentParamsStr = searchParams.toString();
+  const currentParamsRef = useRef(currentParamsStr);
+  currentParamsRef.current = currentParamsStr;
+
   useEffect(() => {
     if (embedded) return;
     if (lastWrittenParamsRef.current === currentParamsStr) {
@@ -259,6 +268,7 @@ export default function Records({
   }, [embedded, currentParamsStr]);
 
   // Persist view state in URL query params (when top-level page) so Back button & shared links retain filters.
+  // Deliberately omits `currentParamsStr` from deps to prevent stale-state writeback races on Back/Nav.
   useEffect(() => {
     if (embedded) return;
     const params = new URLSearchParams();
@@ -271,7 +281,7 @@ export default function Records({
       if (v && fixedFilters[k] !== v) params.set(k, v);
     }
     const nextStr = params.toString();
-    if (nextStr !== currentParamsStr) {
+    if (nextStr !== currentParamsRef.current) {
       lastWrittenParamsRef.current = nextStr;
       setSearchParams(params, { replace: true });
     }
@@ -284,9 +294,18 @@ export default function Records({
     ascending,
     filters,
     fixedFilters,
-    currentParamsStr,
     setSearchParams,
   ]);
+
+  // Clear stale row selections when search or filters change, and scroll table back to top on page change.
+  const filterKeyStr = JSON.stringify(filters);
+  useEffect(() => {
+    setSelectedIds([]);
+  }, [debouncedSearch, filterKeyStr]);
+
+  useEffect(() => {
+    if (tableScrollRef.current) tableScrollRef.current.scrollTop = 0;
+  }, [page, pageSize]);
 
   // Persist user's column customization per module.
   useEffect(() => {
@@ -323,31 +342,38 @@ export default function Records({
   const departmentsBySiteQuery = useQuery({
     queryKey: ['departments-by-site'],
     enabled: module.key === 'assets',
-    staleTime: 120000,
-    queryFn: () => all('departments').catch(() => [] as Row[]),
+    staleTime: 300000,
+    queryFn: () => all('departments', { select: 'id,code,name,site_id' }).catch(() => [] as Row[]),
   });
   const roleIdsFor = (userId: string) =>
     rolesQuery.data?.assignments
       .filter((assignment) => assignment.user_id === userId)
       .map((assignment) => String(assignment.role_id)) ?? [];
 
-  const options = { search: debouncedSearch, page, size: pageSize, sort, ascending, filters };
+  const effectiveFilters = useMemo(
+    () => ({ ...filters, ...fixedFilters }),
+    [filters, fixedFilters],
+  );
+  const options = { search: debouncedSearch, page, size: pageSize, sort, ascending, filters: effectiveFilters };
   const query = useQuery({
     queryKey: ['รายการ', module.key, options],
     queryFn: () => list(module.key, options),
     enabled: can(grants, module.key, 'view'),
+    placeholderData: keepPreviousData,
   });
 
   const filterFields = useMemo(
     () =>
       module.fields
-        .filter((f) =>
-          module.key === 'assets'
-            ? ['category_id', 'site_id', 'department_id', 'status'].includes(f.key)
-            : Boolean(f.options || f.ref),
+        .filter(
+          (f) =>
+            !fixedFilters[f.key] &&
+            (module.key === 'assets'
+              ? ['category_id', 'site_id', 'department_id', 'status'].includes(f.key)
+              : Boolean(f.options || f.ref)),
         )
         .slice(0, 8),
-    [module.fields, module.key],
+    [module.fields, module.key, fixedFilters],
   );
 
   const labelModule = useMemo(
@@ -359,15 +385,22 @@ export default function Records({
     }),
     [module, columns, filterFields],
   );
-  const labels = useLabels(labelModule, query.data?.rows ?? []);
+  const extraFilterIds = useMemo(() => {
+    const map: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(effectiveFilters)) {
+      if (v && !k.startsWith('__')) map[k] = [v];
+    }
+    return map;
+  }, [effectiveFilters]);
+  const labels = useLabels(labelModule, query.data?.rows ?? [], true, extraFilterIds);
 
   const mutation = useMutation({
     mutationFn: ({ values, id }: { values: Record<string, Value | undefined>; id?: string }) =>
       isUsers && isDemo
         ? saveLocalUser(values, id, manageRoles ? selectedRoles : undefined)
         : save(module.key, values, id),
-    onSuccess: () => {
-      void qc.invalidateQueries();
+    onSuccess: (_data, vars) => {
+      void invalidateModule(qc, module.key, vars.id);
       setOpen(false);
       setEditing(undefined);
       setPending(null);
@@ -379,9 +412,10 @@ export default function Records({
 
   const deletion = useMutation({
     mutationFn: (id: string) => remove(module.key, id),
-    onSuccess: () => {
-      void qc.invalidateQueries();
+    onSuccess: (_data, id) => {
+      void invalidateModule(qc, module.key, id);
       setDeleting(null);
+      setSelectedIds((prev) => prev.filter((x) => x !== id));
       toast.success('ลบข้อมูลแล้ว');
     },
     onError: (e) => toast.error(friendlyError(e)),
@@ -403,6 +437,13 @@ export default function Records({
     return <EmptyState text="คุณไม่มีสิทธิ์เข้าถึงหมวดงานนี้" />;
 
   const allowBulkQr = !embedded && module.key === 'assets';
+  const allowBulkDelete =
+    !embedded &&
+    !module.noDelete &&
+    !module.immutable &&
+    can(grants, module.key, 'delete') &&
+    (masterKeys.includes(module.key) || ['employees', 'vendors'].includes(module.key));
+  const allowBulkSelect = allowBulkQr || allowBulkDelete;
   const showActionsCol =
     !embedded ||
     (!module.immutable &&
@@ -411,7 +452,8 @@ export default function Records({
     (isUsers && manageRoles);
   const pageRows = query.data?.rows ?? [];
   const allOnPageSelected =
-    allowBulkQr && pageRows.length > 0 && pageRows.every((r) => selectedIds.includes(r.id));
+    allowBulkSelect && pageRows.length > 0 && pageRows.every((r) => selectedIds.includes(r.id));
+  const totalPages = Math.max(1, Math.ceil((query.data?.count ?? 0) / pageSize));
 
   const warrantyLabels: Record<string, string> = {
     active: 'ใช้งานอยู่',
@@ -559,11 +601,11 @@ export default function Records({
             คอลัมน์
           </button>
         </div>
-        {allowBulkQr && selectedIds.length > 0 && (
+        {allowBulkSelect && selectedIds.length > 0 && (
           <div className="bulk-bar">
             <strong>เลือกแล้ว {selectedIds.length} รายการ</strong>
             <div className="actions">
-              {can(grants, 'assets', 'update') && (
+              {allowBulkQr && can(grants, 'assets', 'update') && (
                 <button
                   type="button"
                   className="primary"
@@ -573,13 +615,26 @@ export default function Records({
                   แก้ไขหมวดหมู่ / สาขา / แผนก
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => navigate('/qr?ids=' + encodeURIComponent(selectedIds.join(',')))}
-              >
-                <QrCode size={16} />
-                พิมพ์ป้าย QR ที่เลือก
-              </button>
+              {allowBulkQr && (
+                <button
+                  type="button"
+                  onClick={() => navigate('/qr?ids=' + encodeURIComponent(selectedIds.join(',')))}
+                >
+                  <QrCode size={16} />
+                  พิมพ์ป้าย QR ที่เลือก
+                </button>
+              )}
+              {allowBulkDelete && (
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={bulkDeleting}
+                  onClick={() => setBulkDeleteOpen(true)}
+                >
+                  <Trash2 size={15} />
+                  ลบที่เลือก ({selectedIds.length})
+                </button>
+              )}
               <button type="button" onClick={() => setSelectedIds([])}>
                 ยกเลิกการเลือก
               </button>
@@ -721,13 +776,14 @@ export default function Records({
                 <input
                   type="checkbox"
                   checked={columns.includes(f.key)}
-                  onChange={() =>
-                    setColumns(
-                      columns.includes(f.key)
-                        ? columns.filter((c) => c !== f.key)
-                        : [...columns, f.key],
-                    )
-                  }
+                  onChange={() => {
+                    if (columns.includes(f.key)) {
+                      if (columns.length <= 1) return;
+                      setColumns(columns.filter((c) => c !== f.key));
+                    } else {
+                      setColumns([...columns, f.key]);
+                    }
+                  }}
                 />
                 {f.label}
               </label>
@@ -747,13 +803,36 @@ export default function Records({
         ) : query.isError ? (
           <ErrorState retry={() => void query.refetch()} />
         ) : !pageRows.length ? (
-          <EmptyState />
+          <EmptyState
+            text={
+              activeFilterChips.length > 0 || debouncedSearch
+                ? 'ไม่พบรายการที่ตรงกับตัวกรองหรือคำค้นหา'
+                : undefined
+            }
+          >
+            {(activeFilterChips.length > 0 || debouncedSearch) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilters({ ...fixedFilters });
+                  setSearch('');
+                  setDebouncedSearch('');
+                  setPage(0);
+                }}
+              >
+                ล้างตัวกรองทั้งหมด
+              </button>
+            )}
+          </EmptyState>
         ) : (
-          <div className="table-scroll">
+          <div
+            ref={tableScrollRef}
+            className={'table-scroll' + (query.isPlaceholderData ? ' is-loading-page' : '')}
+          >
             <table>
               <thead>
                 <tr>
-                  {allowBulkQr && (
+                  {allowBulkSelect && (
                     <th style={{ width: 40 }}>
                       <input
                         type="checkbox"
@@ -815,7 +894,7 @@ export default function Records({
               <tbody>
                 {pageRows.map((row) => (
                   <tr key={row.id}>
-                    {allowBulkQr && (
+                    {allowBulkSelect && (
                       <td>
                         <input
                           type="checkbox"
@@ -1014,10 +1093,10 @@ export default function Records({
         )}
         <footer className="pagination">
           <span>
-            หน้า {page + 1} จาก {Math.max(1, Math.ceil((query.data?.count ?? 0) / pageSize))}
-            {query.data?.count ? ` · ทั้งหมด ${query.data.count} รายการ` : ''}
+            หน้า {page + 1} จาก {totalPages}
+            {query.data?.count ? ` · ทั้งหมด ${query.data.count.toLocaleString('th-TH')} รายการ` : ''}
           </span>
-          <div className="actions">
+          <div className="actions" style={{ flexWrap: 'wrap' }}>
             {!embedded && (
               <select
                 aria-label="จำนวนรายการต่อหน้า"
@@ -1033,9 +1112,36 @@ export default function Records({
                 <option value={100}>100 / หน้า</option>
               </select>
             )}
+            {totalPages > 2 && (
+              <button type="button" disabled={page === 0} onClick={() => setPage(0)}>
+                หน้าแรก
+              </button>
+            )}
             <button type="button" disabled={page === 0} onClick={() => setPage(page - 1)}>
               ก่อนหน้า
             </button>
+            {totalPages > 3 && (
+              <form
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const target = Math.max(1, Math.min(totalPages, Number(pageJump) || page + 1));
+                  setPage(target - 1);
+                  setPageJump('');
+                }}
+              >
+                <input
+                  type="number"
+                  min={1}
+                  max={totalPages}
+                  aria-label="ไปที่หมายเลขหน้า"
+                  placeholder={`${page + 1}/${totalPages}`}
+                  value={pageJump}
+                  onChange={(e) => setPageJump(e.target.value)}
+                  style={{ width: 68, padding: '5px 8px', marginTop: 0, textAlign: 'center' }}
+                />
+              </form>
+            )}
             <button
               type="button"
               disabled={(page + 1) * pageSize >= (query.data?.count ?? 0)}
@@ -1043,6 +1149,15 @@ export default function Records({
             >
               ถัดไป
             </button>
+            {totalPages > 2 && (
+              <button
+                type="button"
+                disabled={page + 1 >= totalPages}
+                onClick={() => setPage(totalPages - 1)}
+              >
+                สุดท้าย
+              </button>
+            )}
           </div>
         </footer>
       </section>
@@ -1107,7 +1222,7 @@ export default function Records({
           rolesError={rolesQuery.isError}
           onRetryRoles={() => void rolesQuery.refetch()}
           onCreated={() => {
-            void qc.invalidateQueries();
+            void invalidateModule(qc, 'profiles');
           }}
           onClose={() => {
             setCreateUserOpen(false);
@@ -1155,9 +1270,41 @@ export default function Records({
           onDone={() => {
             setBulkEditOpen(false);
             setSelectedIds([]);
-            void qc.invalidateQueries();
+            void invalidateModule(qc, 'assets');
           }}
           onClose={() => setBulkEditOpen(false)}
+        />
+      )}
+      {bulkDeleteOpen && allowBulkDelete && selectedIds.length > 0 && (
+        <ConfirmDialog
+          title={`ยืนยันการลบ${module.singular} ${selectedIds.length} รายการ?`}
+          message={
+            ['departments', 'asset_categories', 'asset_subcategories', 'brands', 'asset_models', 'manufacturers'].includes(module.key)
+              ? 'การลบไม่สามารถย้อนกลับได้ แต่ทรัพย์สินหรือประวัติที่เคยผูกกับรายการเหล่านี้จะยังคงอยู่ครบถ้วนโดยเคลียร์ช่องอ้างอิงเป็นค่าว่างให้โดยอัตโนมัติ'
+              : 'การลบไม่สามารถย้อนกลับได้ และรายการที่ยังมีข้อมูลอื่นอ้างอิงอยู่จะถูกข้ามไว้ให้โดยอัตโนมัติ'
+          }
+          busy={bulkDeleting}
+          onClose={() => setBulkDeleteOpen(false)}
+          onConfirm={async () => {
+            setBulkDeleting(true);
+            try {
+              const res = await removeMany(module.key, selectedIds);
+              await invalidateModule(qc, module.key);
+              setBulkDeleteOpen(false);
+              setSelectedIds([]);
+              if (res.failed === 0) {
+                toast.success(`ลบข้อมูลแล้ว ${res.deleted} รายการ`);
+              } else {
+                toast.warning(
+                  `ลบสำเร็จ ${res.deleted} รายการ · ไม่สามารถลบ ${res.failed} รายการ (${friendlyError(res.lastError)})`,
+                );
+              }
+            } catch (e) {
+              toast.error(friendlyError(e));
+            } finally {
+              setBulkDeleting(false);
+            }
+          }}
         />
       )}
       {pending && (
@@ -1202,8 +1349,8 @@ export default function Records({
               : 'ยืนยันการลบรายการ?'
           }
           message={
-            module.key === 'departments'
-              ? 'การลบไม่สามารถย้อนกลับได้ แต่ทรัพย์สิน พนักงาน หรือประวัติที่เคยผูกกับแผนกนี้จะยังคงอยู่ครบถ้วน โดยช่องแผนกจะถูกเคลียร์เป็นค่าว่างให้โดยอัตโนมัติ'
+            ['departments', 'asset_categories', 'asset_subcategories', 'brands', 'asset_models', 'manufacturers'].includes(module.key)
+              ? 'การลบไม่สามารถย้อนกลับได้ แต่ทรัพย์สิน พนักงาน หรือประวัติที่เคยผูกกับรายการนี้จะยังคงอยู่ครบถ้วน โดยช่องอ้างอิงจะถูกเคลียร์เป็นค่าว่างให้โดยอัตโนมัติ'
               : 'การลบไม่สามารถย้อนกลับได้ และไม่สามารถลบรายการที่มีข้อมูลอื่นอ้างอิงอยู่'
           }
           busy={deletion.isPending}

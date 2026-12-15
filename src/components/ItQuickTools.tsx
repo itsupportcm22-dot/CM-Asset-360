@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { save } from '../services/data';
+import { invalidateModule } from '../services/query-cache';
 import {
   buildAssetPatchFromDevice,
   diffDiscoveredWithAsset,
@@ -171,7 +172,7 @@ export function ItQuickTools({
     try {
       await save('assets', buildAssetPatchFromDevice(pendingDevice), asset.id);
       setPendingDevice(null);
-      await qc.invalidateQueries();
+      await invalidateModule(qc, 'assets', asset.id);
       toast.success('อัปเดตสเปกคอมพิวเตอร์เรียบร้อยแล้ว');
     } catch (e) {
       toast.error(friendlyError(e));

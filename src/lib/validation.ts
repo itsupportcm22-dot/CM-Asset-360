@@ -9,27 +9,32 @@ export function schemaFor(module: Module) {
     let schema: z.ZodType;
     if (field.type === 'number')
       schema = z.preprocess(
-        (v) => (v === '' || v === null ? undefined : Number(v)),
+        (v) => (v === '' || v === null || v === undefined ? undefined : Number(v)),
         field.required
-          ? z.number().min(field.min ?? -Infinity)
+          ? z
+              .number({ error: `กรุณาระบุ${field.label}เป็นตัวเลข` })
+              .min(field.min ?? -Infinity)
           : z
-              .number()
+              .number({ error: `กรุณาระบุ${field.label}เป็นตัวเลข` })
               .min(field.min ?? -Infinity)
               .optional(),
       );
     else if (field.type === 'boolean') schema = z.coerce.boolean();
     else {
-      let str = z.string();
-      if (field.required) str = str.min(1, `กรุณาระบุ${field.label}`);
+      const baseStr = z.preprocess((v) => (typeof v === 'string' ? v.trim() : v), z.string());
       if (field.type === 'email') {
         schema = field.required
-          ? str.email('กรุณาระบุอีเมลให้ถูกต้อง')
-          : z.union([z.string().email('กรุณาระบุอีเมลให้ถูกต้อง'), z.literal('')]);
+          ? baseStr.pipe(z.string().min(1, `กรุณาระบุ${field.label}`).email('กรุณาระบุอีเมลให้ถูกต้อง'))
+          : baseStr.pipe(z.union([z.string().email('กรุณาระบุอีเมลให้ถูกต้อง'), z.literal('')]));
       } else if (field.options) {
         const error = `กรุณาเลือก${field.label}จากตัวเลือกที่กำหนด`;
         const optionSchema = z.enum(field.options as [string, ...string[]], { error });
-        schema = field.required ? optionSchema : z.union([optionSchema, z.literal('')], { error });
-      } else schema = str;
+        schema = field.required
+          ? baseStr.pipe(optionSchema)
+          : baseStr.pipe(z.union([optionSchema, z.literal('')], { error }));
+      } else {
+        schema = field.required ? baseStr.pipe(z.string().min(1, `กรุณาระบุ${field.label}`)) : baseStr;
+      }
     }
     shape[field.key] = schema;
   }
@@ -68,6 +73,15 @@ export function schemaFor(module: Module) {
       !data.department_id
     )
       err('employee_id', 'กรุณาเลือกพนักงานหรือแผนก');
+    if (
+      module.key === 'asset_movements' &&
+      !data.to_location_id &&
+      !data.to_employee_id &&
+      !data.to_department_id &&
+      !data.to_site_id &&
+      !data.to_building_id
+    )
+      err('to_location_id', 'กรุณาระบุปลายทางอย่างน้อย 1 ช่อง (สถานที่ / อาคาร / สาขา / แผนก / พนักงาน)');
     for (const field of module.fields.filter(
       (f) => f.type === 'date' || f.type === 'datetime-local',
     )) {

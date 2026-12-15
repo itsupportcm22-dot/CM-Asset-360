@@ -13,18 +13,22 @@ export function QRLabel({
   size = 'a4',
   showBarcode = true,
   companyName = theme.name,
+  departmentName,
 }: {
   asset: Row;
   size?: LabelSize;
   showBarcode?: boolean;
   companyName?: string;
+  departmentName?: string;
 }) {
   const department = useQuery({
     queryKey: ['label-department', asset.department_id],
     queryFn: () => get('departments', String(asset.department_id)),
-    enabled: Boolean(asset.department_id),
-    staleTime: 60000,
+    enabled: departmentName === undefined && Boolean(asset.department_id),
+    staleTime: 300000,
   });
+  const resolvedDeptName =
+    departmentName !== undefined ? departmentName : String(department.data?.name ?? '');
   const [png, setPng] = useState('');
   const [error, setError] = useState(false);
 
@@ -71,7 +75,7 @@ export function QRLabel({
         <div className="qr-label-info">
           <b>{asset.code}</b>
           <span>{asset.name}</span>
-          {department.data?.name && <small>{department.data.name}</small>}
+          {resolvedDeptName && <small>{resolvedDeptName}</small>}
           {asset.serial_number && <small>S/N: {asset.serial_number}</small>}
         </div>
       </div>

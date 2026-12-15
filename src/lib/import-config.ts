@@ -4,14 +4,22 @@ import { fieldLabel, localizeExportRows, t } from './locale';
 export const IMPORTABLE_MODULES = [
   'assets',
   'departments',
+  'asset_categories',
+  'asset_subcategories',
+  'companies',
+  'sites',
+  'buildings',
+  'locations',
+  'brands',
+  'asset_models',
+  'manufacturers',
+  'employees',
+  'vendors',
   'software',
   'software_licenses',
   'software_installations',
   'license_allocations',
   'spare_parts',
-  'employees',
-  'vendors',
-  'locations',
   'pm_plans',
 ] as const;
 
@@ -24,6 +32,16 @@ export function isImportableModule(key: string): key is ImportableModuleKey {
 export const MODULE_IMPORT_HINTS: Partial<Record<ImportableModuleKey, string>> = {
   departments:
     'นำเข้าข้อมูลแผนกทีละหลายรายการจาก Excel / CSV ใช้เฉพาะคอลัมน์ "รหัสแผนก" และ "ชื่อแผนก" (เลือกอัปเดตชื่อแผนกเดิมอัตโนมัติได้เมื่อรหัสแผนกซ้ำในระบบ)',
+  asset_categories:
+    'นำเข้าหมวดหมู่ทรัพย์สินทีละหลายรายการ (เช่น คอมพิวเตอร์, ปริ้นเตอร์, อุปกรณ์เครือข่าย, เครื่องจักร) เพื่อใช้อ้างอิงตอนจัดกลุ่มทรัพย์สิน',
+  asset_subcategories:
+    'นำเข้าหมวดหมู่ย่อยโดยระบุชื่อหรือรหัสหมวดหมู่หลักในคอลัมน์ "หมวดหมู่"',
+  companies: 'นำเข้ารายชื่อบริษัทในเครือทีละหลายรายการ',
+  sites: 'นำเข้ารายชื่อสาขา/โรงงาน พร้อมระบุชื่อหรือรหัสบริษัทในคอลัมน์ "บริษัท" (ไม่บังคับ)',
+  buildings: 'นำเข้ารายชื่ออาคาร พร้อมระบุชื่อหรือรหัสสาขาในคอลัมน์ "สาขา" (ไม่บังคับ)',
+  brands: 'นำเข้ารายชื่อยี่ห้ออุปกรณ์ทีละหลายรายการ (เช่น Dell, HP, Lenovo, Cisco)',
+  asset_models: 'นำเข้ารายชื่อรุ่นอุปกรณ์ พร้อมระบุชื่อยี่ห้อในคอลัมน์ "ยี่ห้อ"',
+  manufacturers: 'นำเข้ารายชื่อผู้ผลิตอุปกรณ์ทีละหลายรายการ',
   software:
     'นำเข้าทะเบียนซอฟต์แวร์ทีละหลายรายการ เช่น Microsoft 365, Windows, Adobe หรือโปรแกรมใช้งานภายใน เพื่อใช้อ้างอิงตอนบันทึกสิทธิ์ใช้งานและการติดตั้ง',
   software_licenses:
@@ -51,6 +69,39 @@ export const TEMPLATE_EXAMPLES: Record<ImportableModuleKey, Record<string, Value
     { code: 'IT', name: 'เทคโนโลยีสารสนเทศ' },
     { code: 'ACC', name: 'บัญชีและการเงิน' },
     { code: 'HR', name: 'ทรัพยากรบุคคล' },
+  ],
+  asset_categories: [
+    { code: 'CAT-PC', name: 'คอมพิวเตอร์และโน้ตบุ๊ก', notes: 'เครื่องคอมพิวเตอร์ตั้งโต๊ะและโน้ตบุ๊ก' },
+    { code: 'CAT-PRT', name: 'เครื่องพิมพ์และสแกนเนอร์', notes: '' },
+    { code: 'CAT-NET', name: 'อุปกรณ์เครือข่าย', notes: 'Switch, Router, Access Point' },
+  ],
+  asset_subcategories: [
+    { code: 'SUB-NB', name: 'โน้ตบุ๊ก (Laptop)', category_id: 'คอมพิวเตอร์และโน้ตบุ๊ก', notes: '' },
+    { code: 'SUB-DT', name: 'คอมพิวเตอร์ตั้งโต๊ะ (Desktop)', category_id: 'คอมพิวเตอร์และโน้ตบุ๊ก', notes: '' },
+  ],
+  companies: [
+    { code: 'CMF', name: 'บริษัท เชียงใหม่โฟรเซ่นฟู้ดส์ จำกัด (มหาชน)', notes: '' },
+  ],
+  sites: [
+    { code: 'SITE-HQ', name: 'สำนักงานใหญ่', company_id: 'CMF', notes: '' },
+    { code: 'SITE-CM', name: 'โรงงานเชียงใหม่', company_id: 'CMF', notes: '' },
+  ],
+  buildings: [
+    { code: 'BLD-01', name: 'อาคารสำนักงานหลัก', site_id: 'สำนักงานใหญ่', notes: '' },
+    { code: 'BLD-02', name: 'อาคารผลิต 1', site_id: 'โรงงานเชียงใหม่', notes: '' },
+  ],
+  brands: [
+    { code: 'DELL', name: 'Dell', notes: '' },
+    { code: 'HP', name: 'HP', notes: '' },
+    { code: 'LENOVO', name: 'Lenovo', notes: '' },
+  ],
+  asset_models: [
+    { code: 'LAT-5450', name: 'Latitude 5450', brand_id: 'Dell', notes: '' },
+    { code: 'TP-T14', name: 'ThinkPad T14 Gen 5', brand_id: 'Lenovo', notes: '' },
+  ],
+  manufacturers: [
+    { code: 'MFG-DELL', name: 'Dell Technologies', notes: '' },
+    { code: 'MFG-HP', name: 'HP Inc.', notes: '' },
   ],
   software: [
     {
@@ -271,6 +322,23 @@ const HEADER_ALIASES: Record<string, string[]> = {
   vendor_id: ['vendor_id', 'vendor', 'supplier', 'ผู้ขาย', 'ผู้จำหน่าย', 'ตัวแทนจำหน่าย'],
   asset_id: ['asset_id', 'asset', 'asset code', 'hostname', 'computer', 'ทรัพย์สิน', 'รหัสทรัพย์สิน', 'เครื่องคอมพิวเตอร์'],
   employee_id: ['employee_id', 'employee', 'user', 'staff', 'พนักงาน', 'รหัสพนักงาน', 'ผู้ใช้งาน'],
+  company_id: ['company_id', 'company', 'บริษัท', 'ชื่อบริษัท'],
+  site_id: ['site_id', 'site', 'branch', 'สาขา', 'ชื่อสาขา', 'ที่ตั้งสาขา'],
+  building_id: ['building_id', 'building', 'อาคาร', 'ชื่ออาคาร'],
+  location_id: ['location_id', 'location', 'room', 'สถานที่', 'ห้อง'],
+  department_id: ['department_id', 'department', 'dept', 'แผนก', 'ชื่อแผนก', 'ฝ่าย'],
+  category_id: ['category_id', 'category', 'asset category', 'หมวดหมู่', 'หมวดหมู่ทรัพย์สิน', 'ประเภท'],
+  subcategory_id: ['subcategory_id', 'subcategory', 'หมวดหมู่ย่อย'],
+  brand_id: ['brand_id', 'brand', 'ยี่ห้อ'],
+  model_id: ['model_id', 'model', 'รุ่น'],
+  manufacturer_id: ['manufacturer_id', 'manufacturer', 'ผู้ผลิต'],
+  serial_number: ['serial_number', 'serial number', 'serial', 's/n', 'sn', 'หมายเลขเครื่อง'],
+  hostname: ['hostname', 'host', 'computer name', 'ชื่อเครื่อง'],
+  ip_address: ['ip_address', 'ip', 'ip address', 'ที่อยู่ ip'],
+  mac_address: ['mac_address', 'mac', 'mac address', 'ที่อยู่ mac'],
+  purchase_price: ['purchase_price', 'purchase price', 'price', 'ราคาซื้อ', 'มูลค่าซื้อ'],
+  warranty_end: ['warranty_end', 'warranty end', 'วันที่สิ้นสุดรับประกัน', 'หมดประกัน'],
+  status: ['status', 'สถานะ'],
   cost: ['cost', 'price', 'amount', 'ค่าใช้จ่าย', 'ราคา', 'มูลค่า'],
   notes: ['notes', 'note', 'remark', 'remarks', 'หมายเหตุ'],
 };
@@ -374,23 +442,40 @@ export function normalizeBooleanInput(raw: Value | undefined): boolean | string 
   return text;
 }
 
+/** Pre-indexes reference candidates into an O(1) lowercase lookup Map for fast Excel validation. */
+export function buildRefIndex(candidates: Row[]): Map<string, string> {
+  const index = new Map<string, string>();
+  const add = (key: unknown, id: string) => {
+    if (key === null || key === undefined) return;
+    const norm = String(key).trim().toLowerCase();
+    if (norm && !index.has(norm)) index.set(norm, id);
+  };
+  for (const c of candidates) {
+    add(c.id, c.id);
+    add(c.code, c.id);
+    add(c.name, c.id);
+    if (c.code && c.name) add(`${c.code} · ${c.name}`, c.id);
+    add(c.license_reference, c.id);
+    add(c.email, c.id);
+    add(c.serial_number, c.id);
+    add(c.hostname, c.id);
+  }
+  return index;
+}
+
+export function resolveRefIdFromIndex(
+  raw: Value | undefined,
+  index: Map<string, string>,
+): string | null {
+  const text = String(raw ?? '').trim();
+  if (!text) return '';
+  return index.get(text.toLowerCase()) ?? null;
+}
+
 export function resolveRefId(raw: Value | undefined, candidates: Row[]): string | null {
   const text = String(raw ?? '').trim();
   if (!text) return '';
-  const lower = text.toLowerCase();
-  // Match UUID/ID, code, name, "CODE · NAME", license_reference, email, serial_number, or hostname.
-  const exact = candidates.find(
-    (c) =>
-      c.id.toLowerCase() === lower ||
-      (c.code && String(c.code).trim().toLowerCase() === lower) ||
-      (c.name && String(c.name).trim().toLowerCase() === lower) ||
-      (c.code && c.name && `${c.code} · ${c.name}`.toLowerCase() === lower) ||
-      (c.license_reference && String(c.license_reference).trim().toLowerCase() === lower) ||
-      (c.email && String(c.email).trim().toLowerCase() === lower) ||
-      (c.serial_number && String(c.serial_number).trim().toLowerCase() === lower) ||
-      (c.hostname && String(c.hostname).trim().toLowerCase() === lower),
-  );
-  return exact ? exact.id : null;
+  return buildRefIndex(candidates).get(text.toLowerCase()) ?? null;
 }
 
 function refGuideHint(ref: string): string {

@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { all, audit, localToday, remove, save, saveMany } from '../services/data';
+import { invalidateModule } from '../services/query-cache';
 import { useAuth } from '../app/auth';
 import { can, friendlyError } from '../lib/permissions';
 import { byKey } from '../lib/modules';
@@ -61,9 +62,11 @@ export default function Depreciation() {
     queryFn: async () => {
       const [records, assets, sites, departments] = await Promise.all([
         all('depreciation_records'),
-        all('assets').catch(() => [] as Row[]),
-        all('sites').catch(() => [] as Row[]),
-        all('departments').catch(() => [] as Row[]),
+        all('assets', {
+          select: 'id,code,name,site_id,department_id,status,purchase_price,purchase_date,it_type',
+        }).catch(() => [] as Row[]),
+        all('sites', { select: 'id,name', sort: 'name', ascending: true }).catch(() => [] as Row[]),
+        all('departments', { select: 'id,name,site_id', sort: 'name', ascending: true }).catch(() => [] as Row[]),
       ]);
       return {
         records,
@@ -204,7 +207,7 @@ export default function Depreciation() {
         editing && editing !== 'new' ? editing.id : undefined,
       );
       setEditing(null);
-      await qc.invalidateQueries();
+      await invalidateModule(qc, 'depreciation_records');
       toast.success('บันทึกข้อมูลค่าเสื่อมราคาแล้ว');
     } catch (e) {
       toast.error(friendlyError(e));
@@ -219,7 +222,7 @@ export default function Depreciation() {
     try {
       await remove('depreciation_records', deleting.id);
       setDeleting(null);
-      await qc.invalidateQueries();
+      await invalidateModule(qc, 'depreciation_records');
       toast.success('ลบรายการค่าเสื่อมราคาแล้ว');
     } catch (e) {
       toast.error(friendlyError(e));
@@ -241,7 +244,7 @@ export default function Depreciation() {
       }));
       await saveMany('depreciation_records', batch);
       setAutoConfirmOpen(false);
-      await qc.invalidateQueries();
+      await invalidateModule(qc, 'depreciation_records');
       toast.success(`สร้างตารางค่าเสื่อมราคาอัตโนมัติแล้ว ${batch.length} ทรัพย์สิน`);
     } catch (e) {
       toast.error(friendlyError(e));

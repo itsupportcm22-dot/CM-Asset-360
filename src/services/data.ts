@@ -6,7 +6,7 @@ import type { Row, Value } from '../types/domain';
 import { loadLocal, localTransaction } from './local-store';
 import { uuid } from '../lib/uuid';
 
-let db = createDemo();
+let db: Record<string, Row[]> = isDemo ? createDemo() : {};
 
 export type ListOptions = {
   search?: string;
@@ -17,7 +17,17 @@ export type ListOptions = {
   ascending?: boolean;
   from?: string;
   to?: string;
+  select?: string;
+  skipCount?: boolean;
 };
+
+function dateBoundaryIso(raw: string, endOfDay: boolean): string {
+  if (raw.includes('T')) return raw;
+  const parsed = new Date(`${raw}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}`);
+  return Number.isNaN(parsed.getTime())
+    ? raw + (endOfDay ? 'T23:59:59.999Z' : 'T00:00:00.000Z')
+    : parsed.toISOString();
+}
 
 export function localToday() {
   return format(new Date(), 'yyyy-MM-dd');
@@ -103,13 +113,14 @@ export async function list(key: string, options: ListOptions = {}) {
     }
     for (const [k, v] of Object.entries(filters))
       if (v && !k.startsWith('__')) rows = rows.filter((r) => String(r[k]) === v);
-    if (from) rows = rows.filter((r) => String(r.created_at) >= from);
-    if (to) rows = rows.filter((r) => String(r.created_at) <= to + 'T23:59:59.999Z');
-    rows.sort(
-      (a, b) =>
+    if (from) rows = rows.filter((r) => String(r.created_at) >= dateBoundaryIso(from, false));
+    if (to) rows = rows.filter((r) => String(r.created_at) <= dateBoundaryIso(to, true));
+    rows.sort((a, b) => {
+      const cmp =
         String(a[sort] ?? '').localeCompare(String(b[sort] ?? ''), undefined, { numeric: true }) *
-        (ascending ? 1 : -1),
-    );
+        (ascending ? 1 : -1);
+      return cmp !== 0 ? cmp : String(a.id ?? '').localeCompare(String(b.id ?? ''));
+    });
     return { rows: rows.slice(page * size, (page + 1) * size), count: rows.length };
   }
   if (!supabase) throw new Error('ยังไม่ได้ตั้งค่า Supabase');
@@ -123,7 +134,7 @@ export async function list(key: string, options: ListOptions = {}) {
             ? 'license_balances'
             : key,
     )
-    .select('*', { count: 'exact' });
+    .select(options.select ?? '*', options.skipCount ? undefined : { count: 'exact' });
   const clean = sanitizePostgrestSearch(search);
   const searchFields =
     key === 'warranty_overview' ? ['name', 'asset_code', 'provider'] : byKey[key]?.search;
@@ -135,13 +146,13 @@ export async function list(key: string, options: ListOptions = {}) {
     q = q.gte(warrantyField, today);
     if (filters.__warranty !== 'active') q = q.lte(warrantyField, warrantyThrough);
   }
-  if (from) q = q.gte('created_at', from);
-  if (to) q = q.lte('created_at', to + 'T23:59:59.999Z');
-  const { data, error, count } = await q
-    .order(sort, { ascending })
-    .range(page * size, (page + 1) * size - 1);
+  if (from) q = q.gte('created_at', dateBoundaryIso(from, false));
+  if (to) q = q.lte('created_at', dateBoundaryIso(to, true));
+  q = q.order(sort, { ascending });
+  if (sort !== 'id') q = q.order('id', { ascending: true });
+  const { data, error, count } = await q.range(page * size, (page + 1) * size - 1);
   if (error) throw error;
-  return { rows: (data ?? []) as Row[], count: count ?? 0 };
+  return { rows: (data ?? []) as unknown as Row[], count: count ?? (data?.length ?? 0) };
 }
 
 export async function get(key: string, id: string) {
@@ -151,7 +162,7 @@ export async function get(key: string, id: string) {
   return data as Row | null;
 }
 
-export async function getMany(key: string, ids: string[]): Promise<Row[]> {
+export async function getMany(key: string, ids: string[], select = '*'): Promise<Row[]> {
   const unique = [...new Set(ids.filter(Boolean))];
   if (!unique.length) return [];
   if (isDemo) {
@@ -170,9 +181,9 @@ export async function getMany(key: string, ids: string[]): Promise<Row[]> {
     const batch = chunks.slice(i, i + CONCURRENCY);
     const results = await Promise.all(
       batch.map(async (chunk) => {
-        const { data, error } = await supabase!.from(key).select('*').in('id', chunk);
+        const { data, error } = await supabase!.from(key).select(select).in('id', chunk);
         if (error) throw error;
-        return (data ?? []) as Row[];
+        return (data ?? []) as unknown as Row[];
       }),
     );
     for (const rows of results) out.push(...rows);
@@ -670,8 +681,9 @@ export async function updateMany(
     return;
   }
   const clean = Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, v === '' ? null : v]));
-  for (let i = 0; i < unique.length; i += 200) {
-    const { error } = await supabase!.from(key).update(clean).in('id', unique.slice(i, i + 200));
+  // Keep chunks at 100 IDs so PostgREST query URLs stay safely under proxy URI length limits.
+  for (let i = 0; i < unique.length; i += 100) {
+    const { error } = await supabase!.from(key).update(clean).in('id', unique.slice(i, i + 100));
     if (error) throw error;
   }
 }
@@ -680,20 +692,95 @@ export async function remove(key: string, id: string) {
   return isDemo ? mutateLocal(() => removeInside(key, id)) : removeInside(key, id);
 }
 
+export async function removeMany(
+  key: string,
+  ids: string[],
+): Promise<{ deleted: number; failed: number; lastError: string }> {
+  const unique = [...new Set(ids.filter(Boolean))];
+  if (!unique.length) return { deleted: 0, failed: 0, lastError: '' };
+  let deleted = 0;
+  let failed = 0;
+  let lastError = '';
+
+  if (isDemo) {
+    await mutateLocal(async () => {
+      for (const id of unique) {
+        try {
+          await removeInside(key, id);
+          deleted++;
+        } catch (e) {
+          failed++;
+          lastError = e instanceof Error ? e.message : String(e);
+        }
+      }
+    });
+    return { deleted, failed, lastError };
+  }
+
+  // Delete in fast chunks of 50; if a chunk fails (e.g. one row still has an FK reference), retry row-by-row.
+  const CHUNK_SIZE = 50;
+  for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + CHUNK_SIZE);
+    const { error } = await supabase!.from(key).delete().in('id', chunk);
+    if (!error) {
+      deleted += chunk.length;
+    } else {
+      for (const id of chunk) {
+        const { error: singleErr } = await supabase!.from(key).delete().eq('id', id);
+        if (!singleErr) {
+          deleted++;
+        } else {
+          failed++;
+          lastError = singleErr.message || String(singleErr);
+        }
+      }
+    }
+  }
+  return { deleted, failed, lastError };
+}
+
+const DEMO_SET_NULL_REFS: Record<string, [string, string][]> = {
+  departments: [
+    ['assets', 'department_id'],
+    ['employees', 'department_id'],
+    ['asset_assignments', 'department_id'],
+    ['asset_movements', 'to_department_id'],
+    ['maintenance_requests', 'department_id'],
+    ['stocktake_sessions', 'department_id'],
+  ],
+  asset_categories: [
+    ['assets', 'category_id'],
+    ['spare_parts', 'category_id'],
+  ],
+  asset_subcategories: [['assets', 'subcategory_id']],
+  brands: [
+    ['assets', 'brand_id'],
+    ['spare_parts', 'brand_id'],
+    ['asset_models', 'brand_id'],
+  ],
+  asset_models: [['assets', 'model_id']],
+  manufacturers: [['assets', 'manufacturer_id']],
+};
+
 async function removeInside(key: string, id: string) {
   if (isDemo) {
-    if (key === 'departments') {
-      const nullableRefs: [string, string][] = [
-        ['assets', 'department_id'],
-        ['employees', 'department_id'],
-        ['asset_assignments', 'department_id'],
-        ['asset_movements', 'to_department_id'],
-        ['maintenance_requests', 'department_id'],
-        ['stocktake_sessions', 'department_id'],
-      ];
-      for (const [tableKey, fieldKey] of nullableRefs) {
+    const setNullRefs = DEMO_SET_NULL_REFS[key];
+    if (setNullRefs) {
+      if (key === 'asset_categories') {
+        const childSubIds = new Set(
+          (db.asset_subcategories ?? []).filter((s) => s.category_id === id).map((s) => s.id),
+        );
+        db.asset_subcategories = (db.asset_subcategories ?? []).filter((s) => s.category_id !== id);
+        for (const a of db.assets ?? []) {
+          if (a.subcategory_id && childSubIds.has(String(a.subcategory_id))) a.subcategory_id = null;
+        }
+      }
+      for (const [tableKey, fieldKey] of setNullRefs) {
         for (const r of db[tableKey] ?? []) {
-          if (r[fieldKey] === id) r[fieldKey] = null;
+          if (r[fieldKey] === id) {
+            r[fieldKey] = null;
+            if (tableKey === 'assets' && fieldKey === 'brand_id') r.model_id = null;
+          }
         }
       }
     } else if (
@@ -754,12 +841,23 @@ async function auditInside(
 }
 
 export async function all(key: string, options: ListOptions = {}) {
-  const result: Row[] = [];
-  for (let page = 0; ; page++) {
-    const batch = await list(key, { ...options, page, size: 500 });
-    result.push(...batch.rows);
-    if (result.length >= batch.count || !batch.rows.length) break;
-    if (result.length > 50000) throw new Error('กรุณาปรับตัวกรองให้เหลือน้อยกว่า 50,000 รายการ');
+  const PAGE_SIZE = 500;
+  const first = await list(key, { ...options, page: 0, size: PAGE_SIZE, skipCount: false });
+  if (first.count > 50000) throw new Error('กรุณาปรับตัวกรองให้เหลือน้อยกว่า 50,000 รายการ');
+  if (first.rows.length >= first.count || !first.rows.length) return first.rows;
+
+  const totalPages = Math.ceil(first.count / PAGE_SIZE);
+  const result: Row[] = [...first.rows];
+  const CONCURRENCY = 4;
+  for (let start = 1; start < totalPages; start += CONCURRENCY) {
+    const pages = Array.from(
+      { length: Math.min(CONCURRENCY, totalPages - start) },
+      (_, idx) => start + idx,
+    );
+    const batches = await Promise.all(
+      pages.map((page) => list(key, { ...options, page, size: PAGE_SIZE, skipCount: true })),
+    );
+    for (const batch of batches) result.push(...batch.rows);
   }
   return result;
 }

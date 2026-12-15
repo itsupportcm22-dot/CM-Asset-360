@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { addDays, format } from 'date-fns';
 import {
@@ -262,87 +262,59 @@ export default function Dashboard() {
 
   const sitesQuery = useQuery({
     queryKey: ['dashboard-sites'],
-    staleTime: 60_000,
-    queryFn: () => all('sites').catch(() => [] as Row[]),
+    staleTime: 300_000,
+    queryFn: () => all('sites', { select: 'id,name', sort: 'name', ascending: true }).catch(() => [] as Row[]),
   });
 
   const query = useQuery({
     queryKey: ['dashboard', selectedSiteId],
+    placeholderData: keepPreviousData,
     queryFn: async (): Promise<Summary> => {
-      if (!isDemo && !selectedSiteId) return (await rpc('dashboard_summary')) as Summary;
-
-      if (isDemo) {
-        const tables = (await loadLocal()).tables;
-        const allAssets = tables.assets ?? [];
-        const allDepts = tables.departments ?? [];
-        const assets = selectedSiteId
-          ? allAssets.filter((a) => String(a.site_id ?? '') === selectedSiteId)
-          : allAssets;
-        const assetIds = new Set(assets.map((a) => a.id));
-        const deptIds = new Set(
-          allDepts.filter((d) => String(d.site_id ?? '') === selectedSiteId).map((d) => d.id),
-        );
-        const requests = selectedSiteId
-          ? (tables.maintenance_requests ?? []).filter(
-              (r) =>
-                assetIds.has(String(r.asset_id ?? '')) ||
-                deptIds.has(String(r.department_id ?? '')),
-            )
-          : (tables.maintenance_requests ?? []);
-        const workOrders = selectedSiteId
-          ? (tables.work_orders ?? []).filter((w) => assetIds.has(String(w.asset_id ?? '')))
-          : (tables.work_orders ?? []);
-        const pmPlans = selectedSiteId
-          ? (tables.pm_plans ?? []).filter((p) => assetIds.has(String(p.asset_id ?? '')))
-          : (tables.pm_plans ?? []);
-        const warranties = selectedSiteId
-          ? (tables.warranties ?? []).filter((w) => assetIds.has(String(w.asset_id ?? '')))
-          : (tables.warranties ?? []);
-
-        return buildSummaryFromRows({
-          assets,
-          requests,
-          workOrders,
-          pmPlans,
-          spareParts: tables.spare_parts ?? [],
-          licenses: tables.software_licenses ?? [],
-          warranties,
-          cats: tables.asset_categories ?? [],
-          settings: tables.system_settings ?? [],
-          siteScoped: Boolean(selectedSiteId),
-        });
+      if (!isDemo) {
+        return (await rpc(
+          'dashboard_summary',
+          selectedSiteId ? { p_site_id: selectedSiteId } : {},
+        )) as Summary;
       }
 
-      // Live Supabase site-scoped summary
-      const [assets, depts, requestsAll, workOrdersAll, pmPlansAll, warrantiesAll, spareParts, licenses, cats, settings] =
-        await Promise.all([
-          all('assets', { filters: { site_id: selectedSiteId } }),
-          all('departments', { filters: { site_id: selectedSiteId } }).catch(() => [] as Row[]),
-          all('maintenance_requests').catch(() => [] as Row[]),
-          all('work_orders').catch(() => [] as Row[]),
-          all('pm_plans').catch(() => [] as Row[]),
-          all('warranties').catch(() => [] as Row[]),
-          all('spare_parts').catch(() => [] as Row[]),
-          all('software_licenses').catch(() => [] as Row[]),
-          all('asset_categories').catch(() => [] as Row[]),
-          all('system_settings').catch(() => [] as Row[]),
-        ]);
+      const tables = (await loadLocal()).tables;
+      const allAssets = tables.assets ?? [];
+      const allDepts = tables.departments ?? [];
+      const assets = selectedSiteId
+        ? allAssets.filter((a) => String(a.site_id ?? '') === selectedSiteId)
+        : allAssets;
       const assetIds = new Set(assets.map((a) => a.id));
-      const deptIds = new Set(depts.map((d) => d.id));
+      const deptIds = new Set(
+        allDepts.filter((d) => String(d.site_id ?? '') === selectedSiteId).map((d) => d.id),
+      );
+      const requests = selectedSiteId
+        ? (tables.maintenance_requests ?? []).filter(
+            (r) =>
+              assetIds.has(String(r.asset_id ?? '')) ||
+              deptIds.has(String(r.department_id ?? '')),
+          )
+        : (tables.maintenance_requests ?? []);
+      const workOrders = selectedSiteId
+        ? (tables.work_orders ?? []).filter((w) => assetIds.has(String(w.asset_id ?? '')))
+        : (tables.work_orders ?? []);
+      const pmPlans = selectedSiteId
+        ? (tables.pm_plans ?? []).filter((p) => assetIds.has(String(p.asset_id ?? '')))
+        : (tables.pm_plans ?? []);
+      const warranties = selectedSiteId
+        ? (tables.warranties ?? []).filter((w) => assetIds.has(String(w.asset_id ?? '')))
+        : (tables.warranties ?? []);
+
       return buildSummaryFromRows({
         assets,
-        requests: requestsAll.filter(
-          (r) =>
-            assetIds.has(String(r.asset_id ?? '')) || deptIds.has(String(r.department_id ?? '')),
-        ),
-        workOrders: workOrdersAll.filter((w) => assetIds.has(String(w.asset_id ?? ''))),
-        pmPlans: pmPlansAll.filter((p) => assetIds.has(String(p.asset_id ?? ''))),
-        warranties: warrantiesAll.filter((w) => assetIds.has(String(w.asset_id ?? ''))),
-        spareParts,
-        licenses,
-        cats,
-        settings,
-        siteScoped: true,
+        requests,
+        workOrders,
+        pmPlans,
+        spareParts: tables.spare_parts ?? [],
+        licenses: tables.software_licenses ?? [],
+        warranties,
+        cats: tables.asset_categories ?? [],
+        settings: tables.system_settings ?? [],
+        siteScoped: Boolean(selectedSiteId),
       });
     },
   });
@@ -678,7 +650,7 @@ export default function Dashboard() {
           )}
         </section>
       </div>
-      <Analytics />
+      <Analytics siteId={selectedSiteId} />
     </>
   );
 }

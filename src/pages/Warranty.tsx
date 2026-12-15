@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { addDays, format } from 'date-fns';
@@ -36,6 +36,7 @@ export default function Warranty() {
     queryKey: ['warranty-overview', filters, debouncedSearch, page],
     queryFn: () => list('warranty_overview', { filters, search: debouncedSearch, page }),
     enabled: canView,
+    placeholderData: keepPreviousData,
   });
 
   if (!canView) return <EmptyState text="คุณไม่มีสิทธิ์เข้าถึงหมวดงานนี้" />;

@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
+import { Suspense, useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { NavLink, Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
 import {
@@ -51,6 +51,7 @@ import { isDemo } from '../lib/supabase';
 import { theme } from '../lib/theme';
 import { toast } from 'sonner';
 import { Scanner } from '../components/Scanner';
+import { LoadingSkeleton } from '../components/ui';
 import { CommandPalette } from '../components/CommandPalette';
 import { useAlerts } from '../services/alerts';
 import { isBackupOverdue, loadLocal, subscribeLocal } from '../services/local-store';
@@ -540,22 +541,6 @@ export default function Layout() {
                 </div>
               )}
             </div>
-            <button
-              type="button"
-              className="icon-button"
-              aria-label="ออกจากระบบ"
-              title="ออกจากระบบ"
-              onClick={async () => {
-                try {
-                  await logout();
-                  navigate('/login');
-                } catch {
-                  toast.error('ออกจากระบบไม่สำเร็จ');
-                }
-              }}
-            >
-              <LogOut size={17} />
-            </button>
           </div>
         </header>
         {isDemo && (
@@ -585,7 +570,9 @@ export default function Layout() {
               ))}
             </div>
           )}
-          <Outlet />
+          <Suspense fallback={<LoadingSkeleton />}>
+            <Outlet />
+          </Suspense>
         </main>
         <CommandPalette
           open={paletteOpen}

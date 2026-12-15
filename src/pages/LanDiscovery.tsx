@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { all, save } from '../services/data';
+import { invalidateModule } from '../services/query-cache';
 import { isDemo } from '../lib/supabase';
 import { useAuth } from '../app/auth';
 import { can, friendlyError } from '../lib/permissions';
@@ -167,11 +168,14 @@ export default function LanDiscovery() {
     queryFn: async () => {
       const [discovered, assets, categories, brands, sites, departments] = await Promise.all([
         all('discovered_devices').catch(() => [] as Row[]),
-        all('assets'),
-        all('asset_categories').catch(() => [] as Row[]),
-        all('brands').catch(() => [] as Row[]),
-        all('sites').catch(() => [] as Row[]),
-        all('departments').catch(() => [] as Row[]),
+        all('assets', {
+          select:
+            'id,code,name,serial_number,mac_address,hostname,ip_address,it_type,operating_system,os_version,cpu,ram,storage,gpu,domain,antivirus',
+        }),
+        all('asset_categories', { select: 'id,name', sort: 'name', ascending: true }).catch(() => [] as Row[]),
+        all('brands', { select: 'id,name', sort: 'name', ascending: true }).catch(() => [] as Row[]),
+        all('sites', { select: 'id,name,company_id', sort: 'name', ascending: true }).catch(() => [] as Row[]),
+        all('departments', { select: 'id,name,site_id', sort: 'name', ascending: true }).catch(() => [] as Row[]),
       ]);
       return {
         devices: discovered.map(rowToDiscovered),
@@ -511,7 +515,8 @@ export default function LanDiscovery() {
       setSelectedIds((prev) => prev.filter((id) => id !== device.id));
       setInspecting(null);
       if (!options?.skipInvalidate) {
-        await qc.invalidateQueries();
+        await invalidateModule(qc, 'assets');
+      await invalidateModule(qc, 'discovered_devices');
       }
       if (!options?.silent) {
         toast.success(`ลงทะเบียนทรัพย์สิน ${created.code} · ${created.name} แล้ว`);
@@ -543,7 +548,8 @@ export default function LanDiscovery() {
         device.id,
       );
       setInspecting(null);
-      await qc.invalidateQueries();
+      await invalidateModule(qc, 'assets');
+      await invalidateModule(qc, 'discovered_devices');
       toast.success(`อัปเดตข้อมูล ${asset.code} · ${asset.name} แล้ว`);
     } catch (e) {
       toast.error(friendlyError(e));
@@ -579,7 +585,8 @@ export default function LanDiscovery() {
         const ok = await importAsNewAsset(dev, false, { silent: true, skipInvalidate: true });
         if (ok) okCount++;
       }
-      await qc.invalidateQueries();
+      await invalidateModule(qc, 'assets');
+      await invalidateModule(qc, 'discovered_devices');
       if (okCount > 0) {
         toast.success(`ลงทะเบียนทรัพย์สินใหม่เรียบร้อยแล้ว ${okCount} รายการ`);
       }

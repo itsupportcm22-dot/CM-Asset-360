@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { list, save, remove } from '../services/data';
+import { invalidateModule } from '../services/query-cache';
 import { modules } from '../lib/modules';
 import { actions, can, friendlyError } from '../lib/permissions';
 import { useAuth } from '../app/auth';
@@ -43,7 +44,8 @@ export default function AccessEditor({ module, record }: { module: string; recor
             ? { role_id: record.id, module: target, action }
             : { user_id: record.id, role_id: target },
         );
-      await qc.invalidateQueries();
+      await qc.invalidateQueries({ queryKey: ['access', table, record.id] });
+      await invalidateModule(qc, table);
       await refreshPermissions();
       toast.success(
         isDemo
@@ -72,7 +74,8 @@ export default function AccessEditor({ module, record }: { module: string; recor
           }
         }
       }
-      await qc.invalidateQueries();
+      await qc.invalidateQueries({ queryKey: ['access', table, record.id] });
+      await invalidateModule(qc, table);
       await refreshPermissions();
       toast.success('ปรับปรุงสิทธิ์ทั้งแถวแล้ว');
     } catch (e) {

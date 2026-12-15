@@ -11,6 +11,7 @@ import {
 } from 'date-fns';
 import { toast } from 'sonner';
 import { list, localToday, rpc } from '../services/data';
+import { invalidateModule } from '../services/query-cache';
 import { PageHeader, ErrorState, LoadingSkeleton, EmptyState } from '../components/ui';
 import { can, friendlyError } from '../lib/permissions';
 import { useAuth } from '../app/auth';
@@ -162,7 +163,8 @@ export default function Calendar() {
               setBusy(true);
               try {
                 const count = await rpc('generate_pm_orders');
-                void qc.invalidateQueries();
+                await invalidateModule(qc, 'pm_plans');
+                await invalidateModule(qc, 'work_orders');
                 toast.success(String(count) + ' ใบงานตามกำหนดถูกสร้างแล้ว');
               } catch (e) {
                 toast.error(friendlyError(e));

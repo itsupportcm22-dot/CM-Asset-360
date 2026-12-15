@@ -467,6 +467,59 @@ await check('deleting a referenced department clears links via ON DELETE SET NUL
   assert.equal((await db.query(`select department_id from public.stocktake_sessions where id='${stocktake.id}'`)).rows[0].department_id, null);
 });
 
+await check('priority alerts, bulk read_alerts, site-scoped dashboard/analytics, and master catalog ON DELETE SET NULL work', async () => {
+  const co = await insert("insert into public.companies(name) values('Co Scope') returning id");
+  const sA = await insert(`insert into public.sites(name,company_id) values('Site Alpha','${co.id}') returning id`);
+  const sB = await insert(`insert into public.sites(name,company_id) values('Site Beta','${co.id}') returning id`);
+  const cat = await insert("insert into public.asset_categories(code,name) values('CAT-DEL','Temp Cat') returning id");
+  const sub = await insert(`insert into public.asset_subcategories(code,name,category_id) values('SUB-DEL','Temp Sub','${cat.id}') returning id`);
+  const br = await insert("insert into public.brands(code,name) values('BR-DEL','Temp Brand') returning id");
+  const mod = await insert(`insert into public.asset_models(code,name,brand_id) values('MOD-DEL','Temp Model','${br.id}') returning id`);
+  const mfg = await insert("insert into public.manufacturers(code,name) values('MFG-DEL','Temp Mfg') returning id");
+
+  const assetA = await insert(
+    `insert into public.assets(name,status,company_id,site_id,category_id,subcategory_id,brand_id,model_id,manufacturer_id,purchase_price,warranty_end)
+     values('Scoped Asset A','active','${co.id}','${sA.id}','${cat.id}','${sub.id}','${br.id}','${mod.id}','${mfg.id}',25000,current_date + 5) returning id, code`,
+  );
+  await insert(
+    `insert into public.assets(name,status,company_id,site_id,purchase_price)
+     values('Scoped Asset B','active','${co.id}','${sB.id}',10000) returning id`,
+  );
+
+  // Site-scoped dashboard_summary & analytics_summary
+  const dashA = (await db.query(`select public.dashboard_summary('${sA.id}') as d`)).rows[0].d;
+  assert.equal(Number(dashA.metrics['Total Assets']), 1);
+  assert.equal(Number(dashA.totalPurchaseValue), 25000);
+  const anaA = (await db.query(`select public.analytics_summary('${sA.id}') as d`)).rows[0].d;
+  assert.ok(Array.isArray(anaA.departments));
+
+  // Priority alerts + warranty name includes asset code + bulk read_alerts
+  const alertRows = (await db.query('select * from public.alerts()')).rows;
+  const warAlert = alertRows.find((r) => r.id === 'warranty:assets:' + assetA.id);
+  assert.ok(warAlert, 'Expected warranty alert for assetA');
+  assert.ok(String(warAlert.name).includes(assetA.code), 'Warranty alert should include asset code');
+  const marked = (await db.query(`select public.read_alerts(ARRAY['${warAlert.id}']) as n`)).rows[0].n;
+  assert.equal(Number(marked), 1);
+  const afterRead = (await db.query('select * from public.alerts()')).rows.find((r) => r.id === warAlert.id);
+  assert.equal(afterRead.is_read, true);
+
+  // Deleting referenced category (with child subcategory), brand (with child model), and manufacturer clears links cleanly
+  await db.exec(`delete from public.asset_categories where id='${cat.id}'`);
+  await db.exec(`delete from public.brands where id='${br.id}'`);
+  await db.exec(`delete from public.manufacturers where id='${mfg.id}'`);
+
+  const afterDel = (
+    await db.query(
+      `select category_id, subcategory_id, brand_id, model_id, manufacturer_id from public.assets where id='${assetA.id}'`,
+    )
+  ).rows[0];
+  assert.equal(afterDel.category_id, null);
+  assert.equal(afterDel.subcategory_id, null);
+  assert.equal(afterDel.brand_id, null);
+  assert.equal(afterDel.model_id, null);
+  assert.equal(afterDel.manufacturer_id, null);
+});
+
 await check('seed data loads in the migrated database', async () => {
   const seedDb = new PGlite();
   await seedDb.exec(bootstrap);

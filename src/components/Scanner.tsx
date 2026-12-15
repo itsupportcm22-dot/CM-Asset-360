@@ -30,6 +30,10 @@ export function Scanner({
   const video = useRef<HTMLVideoElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const lastScanRef = useRef<{ value: string; at: number }>({ value: '', at: 0 });
+  const onCloseRef = useRef(onClose);
+  const onDetectRef = useRef(onDetectAssetId);
+  onCloseRef.current = onClose;
+  onDetectRef.current = onDetectAssetId;
   const navigate = useNavigate();
   const [cameraReady, setCameraReady] = useState(false);
   const [message, setMessage] = useState('กำลังเปิดกล้อง…');
@@ -53,21 +57,25 @@ export function Scanner({
       const directPath = parseAssetPathFromScan(value);
       if (directPath) {
         const assetId = directPath.replace('/assets/', '');
-        if (onDetectAssetId) onDetectAssetId(assetId);
+        if (onDetectRef.current) onDetectRef.current(assetId);
         else navigate(directPath);
-        if (continuous && onDetectAssetId) {
+        if (continuous && onDetectRef.current) {
           setMessage(`สแกนรหัสแล้ว — พร้อมสแกนรายการถัดไป`);
           setManual('');
           return false;
         }
-        onClose();
+        onCloseRef.current();
         return true;
       }
 
       // 2) Otherwise look up by Asset Code / Barcode / Asset Tag / Serial Number
       setSearching(true);
       try {
-        const res = await list('assets', { search: value, size: 10 });
+        const res = await list('assets', {
+          search: value,
+          size: 10,
+          select: 'id,code,name,barcode,asset_tag,serial_number',
+        });
         const needle = value.toLowerCase();
         const exact =
           res.rows.find((r) =>
@@ -76,14 +84,14 @@ export function Scanner({
             ),
           ) ?? (res.rows.length === 1 ? res.rows[0] : null);
         if (exact) {
-          if (onDetectAssetId) onDetectAssetId(exact.id);
+          if (onDetectRef.current) onDetectRef.current(exact.id);
           else navigate('/assets/' + exact.id);
-          if (continuous && onDetectAssetId) {
+          if (continuous && onDetectRef.current) {
             setMessage(`พบ ${exact.code ?? exact.name} — พร้อมสแกนรายการถัดไป`);
             setManual('');
             return false;
           }
-          onClose();
+          onCloseRef.current();
           return true;
         }
         setMessage(`ไม่พบทรัพย์สินที่ตรงกับ "${value}" กรุณาตรวจสอบรหัสหรือลองสแกนใหม่`);
@@ -95,7 +103,7 @@ export function Scanner({
         setSearching(false);
       }
     },
-    [continuous, navigate, onClose, onDetectAssetId],
+    [continuous, navigate],
   );
 
   useEffect(() => {

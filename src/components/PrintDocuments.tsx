@@ -353,7 +353,8 @@ export function PrintListModal({
   const dataQuery = useQuery({
     queryKey: ['print-list', module.key, columns.join(','), options],
     queryFn: async () => {
-      const rows = await all(module.key, options);
+      const selectCols = [...new Set(['id', ...columns])].join(',');
+      const rows = await all(module.key, { ...options, select: selectCols });
       const refFields = visibleFields.filter((f) => f.ref);
       const uniqueRefs = [...new Set(refFields.map((f) => f.ref!))];
       const labelMaps: Record<string, Record<string, string>> = {};
@@ -368,7 +369,7 @@ export function PrintListModal({
             }
           }
           if (!ids.size) return;
-          const fetched = await getMany(ref, [...ids]);
+          const fetched = await getMany(ref, [...ids], 'id,code,name');
           labelMaps[ref] = Object.fromEntries(
             fetched.map((item) => [
               item.id,
@@ -428,6 +429,11 @@ export function PrintListModal({
             <strong>เงื่อนไขการกรอง: </strong>
             {filterSummary.length > 0 ? filterSummary.join(' · ') : 'ทั้งหมด (ไม่ระบุตัวกรอง)'}
           </div>
+          {rows.length > 500 && (
+            <p className="notice no-print" style={{ marginBottom: 12 }}>
+              มีข้อมูลจำนวนมาก ({rows.length.toLocaleString('th-TH')} รายการ) — หากหน้าตัวอย่างพิมพ์ช้า แนะนำกรองตามสาขา แผนก หรือหมวดหมู่ก่อนพิมพ์
+            </p>
+          )}
 
           {rows.length === 0 ? (
             <p className="muted" style={{ textAlign: 'center', padding: '24px 0' }}>

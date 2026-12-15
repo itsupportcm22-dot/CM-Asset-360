@@ -5,6 +5,7 @@ import { storedOption } from '../src/lib/locale';
 import { navGroups, resolveNavGroup } from '../src/lib/navigation';
 import {
   IMPORTABLE_MODULES,
+  buildRefIndex,
   buildSmartMapping,
   buildTemplateSheets,
   isImportableModule,
@@ -12,8 +13,10 @@ import {
   normalizeDateInput,
   normalizeNumberInput,
   resolveRefId,
+  resolveRefIdFromIndex,
   type ImportableModuleKey,
 } from '../src/lib/import-config';
+import { BACKUP_TABLES } from '../src/services/backup';
 import type { Row } from '../src/types/domain';
 
 describe('Software & License bulk import config', () => {
@@ -179,5 +182,63 @@ describe('Software & License bulk import config', () => {
       });
       expect(parsed.success).toBe(true);
     }
+  });
+
+  it('supports bulk import templates for all newly added master catalog modules and O(1) ref index', () => {
+    const newMasters: ImportableModuleKey[] = [
+      'asset_categories',
+      'asset_subcategories',
+      'companies',
+      'sites',
+      'buildings',
+      'brands',
+      'asset_models',
+      'manufacturers',
+    ];
+    for (const key of newMasters) {
+      expect(isImportableModule(key)).toBe(true);
+      const mod = byKey[key];
+      const fields = mod.fields.filter((f) => !f.readonly);
+      const tpl = buildTemplateSheets(key, mod.title, fields);
+      expect(tpl.dataRows.length).toBeGreaterThanOrEqual(1);
+      const headers = Object.keys(tpl.dataRows[0]);
+      const mapping = buildSmartMapping(headers, fields);
+      for (const f of fields) {
+        expect(mapping[f.key], `${key}.${f.key} should auto-map`).toBeTruthy();
+      }
+    }
+
+    const idx = buildRefIndex([
+      { id: 'u1', code: 'CAT-PC', name: 'คอมพิวเตอร์' },
+      { id: 'u2', code: 'DELL', name: 'Dell' },
+    ]);
+    expect(resolveRefIdFromIndex('cat-pc', idx)).toBe('u1');
+    expect(resolveRefIdFromIndex('CAT-PC · คอมพิวเตอร์', idx)).toBe('u1');
+    expect(resolveRefIdFromIndex('dell', idx)).toBe('u2');
+    expect(resolveRefIdFromIndex('missing', idx)).toBeNull();
+  });
+
+  it('trims pasted whitespace in validation, checks movement target, and lists valid backup tables', () => {
+    const empSchema = schemaFor(byKey.employees);
+    expect(empSchema.safeParse({ code: 'E1', name: '  สมชาย  ', email: ' a@b.co ', department_id: '', notes: '' }).success).toBe(true);
+    expect(empSchema.safeParse({ code: 'E1', name: '   ', email: '', department_id: '', notes: '' }).success).toBe(false);
+
+    const moveSchema = schemaFor(byKey.asset_movements);
+    const noDest = moveSchema.safeParse({
+      asset_id: 'a1',
+      kind: 'relocation',
+      to_location_id: '',
+      to_employee_id: '',
+      to_department_id: '',
+      to_site_id: '',
+      to_building_id: '',
+      reason: 'ย้ายเครื่อง',
+      notes: '',
+    });
+    expect(noDest.success).toBe(false);
+
+    expect(BACKUP_TABLES).toContain('asset_models');
+    expect(BACKUP_TABLES).not.toContain('floors');
+    expect(BACKUP_TABLES).not.toContain('models');
   });
 });

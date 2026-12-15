@@ -157,7 +157,9 @@ export default function Monitor() {
       }
     };
     const onFsChange = () => {
-      // Allow users pressing browser Esc in native fullscreen to stay synced cleanly.
+      if (!document.fullscreenElement) {
+        setWallboard(false);
+      }
     };
     document.addEventListener('keydown', onKeyDown);
     document.addEventListener('fullscreenchange', onFsChange);
@@ -211,16 +213,22 @@ export default function Monitor() {
     });
   }
 
+  const localApiUnavailableRef = useRef(false);
+
   const inventoryQuery = useQuery({
     queryKey: ['monitor-computers'],
     enabled: canView,
     staleTime: 30000,
     queryFn: async () => {
       const [assets, departments, employees, locations] = await Promise.all([
-        all('assets', { filters: { __it: 'true' } }),
-        all('departments').catch(() => [] as Row[]),
-        all('employees').catch(() => [] as Row[]),
-        all('locations').catch(() => [] as Row[]),
+        all('assets', {
+          filters: { __it: 'true' },
+          select:
+            'id,code,name,status,it_type,ip_address,hostname,mac_address,operating_system,ram,department_id,employee_id,location_id,last_seen_at',
+        }),
+        all('departments', { select: 'id,name' }).catch(() => [] as Row[]),
+        all('employees', { select: 'id,name' }).catch(() => [] as Row[]),
+        all('locations', { select: 'id,name' }).catch(() => [] as Row[]),
       ]);
       return {
         assets,
@@ -269,30 +277,37 @@ export default function Monitor() {
     refetchInterval: intervalMs > 0 ? intervalMs : false,
     refetchOnWindowFocus: false,
     queryFn: async ({ signal }): Promise<ProbeResponse> => {
-      try {
-        const res = await fetch('/api/lan/ping-hosts', {
-          method: 'POST',
-          signal,
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ips: activeIps }),
-        });
-        const ct = res.headers.get('content-type') ?? '';
-        if (res.ok && ct.includes('application/json')) {
-          const data = (await res.json()) as { checkedAt: string; results: ProbeResult[] };
-          return { ...data, mode: 'live' };
+      if (!localApiUnavailableRef.current) {
+        try {
+          const res = await fetch('/api/lan/ping-hosts', {
+            method: 'POST',
+            signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ips: activeIps }),
+          });
+          const ct = res.headers.get('content-type') ?? '';
+          if (res.ok && ct.includes('application/json')) {
+            const data = (await res.json()) as { checkedAt: string; results: ProbeResult[] };
+            return { ...data, mode: 'live' };
+          }
+          if (res.status === 429) {
+            throw new Error('ระบบกำลังตรวจเช็กสถานะเครือข่ายอยู่ กรุณารอสักครู่');
+          }
+          localApiUnavailableRef.current = true;
+        } catch (err) {
+          if (signal.aborted || (err instanceof Error && err.message.includes('ตรวจเช็ก'))) {
+            throw err;
+          }
+          localApiUnavailableRef.current = true;
         }
-        if (res.status === 429) {
-          throw new Error('ระบบกำลังตรวจเช็กสถานะเครือข่ายอยู่ กรุณารอสักครู่');
-        }
-      } catch (err) {
-        if (signal.aborted || (err instanceof Error && err.message.includes('ตรวจเช็ก'))) {
-          throw err;
-        }
-        // Fallback below when running on static cloud host without local scanner API.
       }
+      // Cloud/Agent mode: pull fresh last_seen_at snapshot so Wallboard & manual refresh stay live!
+      const refreshed = await inventoryQuery.refetch();
+      const freshById = new Map((refreshed.data?.assets ?? []).map((a) => [a.id, a]));
       const now = Date.now();
       const results: ProbeResult[] = (activeGroup?.computers ?? []).map((c) => {
-        const seen = c.last_seen_at ? new Date(String(c.last_seen_at)).getTime() : 0;
+        const latest = freshById.get(c.id) ?? c;
+        const seen = latest.last_seen_at ? new Date(String(latest.last_seen_at)).getTime() : 0;
         const online = Boolean(seen && now - seen <= 15 * 60 * 1000);
         return { ip: String(c.ip_address).trim(), online, latencyMs: null, method: null };
       });
