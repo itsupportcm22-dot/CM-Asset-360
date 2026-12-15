@@ -436,6 +436,37 @@ await check('direct asset site/department edit works, auto-derives hierarchy, an
   await assert.rejects(db.exec(`update public.assets set status='disposed' where id='${a7.id}'`));
 });
 
+await check('deleting a referenced department clears links via ON DELETE SET NULL without blocking or deleting children', async () => {
+  const dept = await insert("insert into public.departments(code,name) values('TMP-DEL','Temp Department') returning id");
+  const emp = await insert(`insert into public.employees(name,department_id) values('Dept Staff','${dept.id}') returning id`);
+  const activeAsset = await insert(`insert into public.assets(name,status,department_id) values('Dept Active PC','active','${dept.id}') returning id`);
+  const disposedAsset = await insert(`insert into public.assets(name,status,department_id) values('Dept Disposed PC','disposed','${dept.id}') returning id`);
+  const assign = await insert(
+    `insert into public.asset_assignments(asset_id,employee_id,department_id,kind) values('${activeAsset.id}','${emp.id}','${dept.id}','assignment') returning id`,
+  );
+  const move = await insert(
+    `insert into public.asset_movements(asset_id,kind,to_department_id,reason) values('${activeAsset.id}','transfer','${dept.id}','Dept move') returning id`,
+  );
+  const req = await insert(
+    `insert into public.maintenance_requests(asset_id,department_id,description,priority,status) values('${activeAsset.id}','${dept.id}','Dept issue','Low','New') returning id`,
+  );
+  const stocktake = await insert(
+    `insert into public.stocktake_sessions(name,department_id,status) values('Dept Audit','${dept.id}','Open') returning id`,
+  );
+
+  // Delete the referenced department as Super Admin
+  await db.exec(`delete from public.departments where id='${dept.id}'`);
+
+  assert.equal((await db.query(`select count(*) from public.departments where id='${dept.id}'`)).rows[0].count, 0);
+  assert.equal((await db.query(`select department_id from public.employees where id='${emp.id}'`)).rows[0].department_id, null);
+  assert.equal((await db.query(`select department_id from public.assets where id='${activeAsset.id}'`)).rows[0].department_id, null);
+  assert.equal((await db.query(`select department_id from public.assets where id='${disposedAsset.id}'`)).rows[0].department_id, null);
+  assert.equal((await db.query(`select department_id from public.asset_assignments where id='${assign.id}'`)).rows[0].department_id, null);
+  assert.equal((await db.query(`select to_department_id from public.asset_movements where id='${move.id}'`)).rows[0].to_department_id, null);
+  assert.equal((await db.query(`select department_id from public.maintenance_requests where id='${req.id}'`)).rows[0].department_id, null);
+  assert.equal((await db.query(`select department_id from public.stocktake_sessions where id='${stocktake.id}'`)).rows[0].department_id, null);
+});
+
 await check('seed data loads in the migrated database', async () => {
   const seedDb = new PGlite();
   await seedDb.exec(bootstrap);

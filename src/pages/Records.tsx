@@ -1196,8 +1196,16 @@ export default function Records({
       />
       {deleting && (
         <ConfirmDialog
-          title="ยืนยันการลบรายการ?"
-          message="การลบไม่สามารถย้อนกลับได้ และไม่สามารถลบรายการที่มีข้อมูลอื่นอ้างอิงอยู่"
+          title={
+            module.key === 'departments'
+              ? `ยืนยันการลบแผนก "${String(deleting.name ?? deleting.code ?? '')}"?`
+              : 'ยืนยันการลบรายการ?'
+          }
+          message={
+            module.key === 'departments'
+              ? 'การลบไม่สามารถย้อนกลับได้ แต่ทรัพย์สิน พนักงาน หรือประวัติที่เคยผูกกับแผนกนี้จะยังคงอยู่ครบถ้วน โดยช่องแผนกจะถูกเคลียร์เป็นค่าว่างให้โดยอัตโนมัติ'
+              : 'การลบไม่สามารถย้อนกลับได้ และไม่สามารถลบรายการที่มีข้อมูลอื่นอ้างอิงอยู่'
+          }
           busy={deletion.isPending}
           onClose={() => setDeleting(null)}
           onConfirm={() => deletion.mutate(deleting.id)}

@@ -682,12 +682,27 @@ export async function remove(key: string, id: string) {
 
 async function removeInside(key: string, id: string) {
   if (isDemo) {
-    if (
+    if (key === 'departments') {
+      const nullableRefs: [string, string][] = [
+        ['assets', 'department_id'],
+        ['employees', 'department_id'],
+        ['asset_assignments', 'department_id'],
+        ['asset_movements', 'to_department_id'],
+        ['maintenance_requests', 'department_id'],
+        ['stocktake_sessions', 'department_id'],
+      ];
+      for (const [tableKey, fieldKey] of nullableRefs) {
+        for (const r of db[tableKey] ?? []) {
+          if (r[fieldKey] === id) r[fieldKey] = null;
+        }
+      }
+    } else if (
       Object.values(byKey).some((m) =>
         m.fields.some((f) => f.ref === key && db[m.key]?.some((r) => r[f.key] === id)),
       )
-    )
+    ) {
       throw new Error('ไม่สามารถลบได้ เนื่องจากมีรายการอื่นอ้างอิงข้อมูลนี้อยู่');
+    }
     const table = db[key] ?? [];
     const row = table.find((r) => r.id === id);
     db[key] = table.filter((r) => r.id !== id);
