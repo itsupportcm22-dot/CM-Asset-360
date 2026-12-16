@@ -209,6 +209,7 @@ export function createDemo(): Record<string, Row[]> {
       publisher: 'Microsoft',
       version: 'Subscription',
       license_model: 'SaaS',
+      purchase_type: 'Annual',
     }),
   ];
   db.software_licenses = [
@@ -217,6 +218,7 @@ export function createDemo(): Record<string, Row[]> {
       software_id: 'soft-1',
       purchased_quantity: 25,
       license_type: 'Per User',
+      purchase_type: 'Annual',
       expiration_date: date(24),
       cost: 95000,
     }),

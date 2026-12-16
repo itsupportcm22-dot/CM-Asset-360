@@ -58,4 +58,14 @@ describe('Thai interface and import compatibility', () => {
     expect(displayValue('new_value', { status: 'active' }, 'audit_logs')).toContain('"active"');
     expect(displayValue('new_value', { status: 'active' }, 'audit_logs')).not.toBe('[object Object]');
   });
+  it('supports software & license purchase_type Thai labels and Excel import options', () => {
+    const opts = ['One-time', 'Annual', 'Other'];
+    expect(displayValue('purchase_type', 'One-time', 'software')).toBe('ซื้อขาด');
+    expect(displayValue('purchase_type', 'Annual', 'software_licenses')).toBe('ปีต่อปี');
+    expect(displayValue('purchase_type', 'Other', 'software_licenses')).toBe('อื่น ๆ');
+    expect(storedOption('ซื้อขาด', opts)).toBe('One-time');
+    expect(storedOption('ปีต่อปี', opts)).toBe('Annual');
+    expect(storedOption('อื่นๆ', opts)).toBe('Other');
+    expect(storedOption('อื่น ๆ', opts)).toBe('Other');
+  });
 });

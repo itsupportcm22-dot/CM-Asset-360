@@ -142,7 +142,7 @@ export async function exportRows(module: Module, filters: Parameters<typeof list
 
 function loadSavedColumns(moduleKey: string, fallback: string[], validKeys: string[]): string[] {
   try {
-    const raw = localStorage.getItem('cm-asset-360-cols-v2:' + moduleKey);
+    const raw = localStorage.getItem('cm-asset-360-cols-v3:' + moduleKey);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed) || parsed.length === 0) return fallback;
@@ -151,6 +151,15 @@ function loadSavedColumns(moduleKey: string, fallback: string[], validKeys: stri
     return cleaned.length > 0 ? cleaned : fallback;
   } catch {
     return fallback;
+  }
+}
+
+function saveColumnsPreference(moduleKey: string, cols: string[] | null) {
+  try {
+    if (cols) localStorage.setItem('cm-asset-360-cols-v3:' + moduleKey, JSON.stringify(cols));
+    else localStorage.removeItem('cm-asset-360-cols-v3:' + moduleKey);
+  } catch {
+    // Ignore storage quota errors.
   }
 }
 
@@ -329,15 +338,6 @@ export default function Records({
   useEffect(() => {
     if (tableScrollRef.current) tableScrollRef.current.scrollTop = 0;
   }, [page, pageSize]);
-
-  // Persist user's column customization per module / view.
-  useEffect(() => {
-    try {
-      localStorage.setItem('cm-asset-360-cols-v2:' + colStorageKey, JSON.stringify(columns));
-    } catch {
-      // Ignore storage quota errors.
-    }
-  }, [colStorageKey, columns]);
 
   const isUsers = module.key === 'profiles';
   const manageRoles = can(grants, 'roles', 'manage');
@@ -794,12 +794,15 @@ export default function Records({
                   type="checkbox"
                   checked={columns.includes(f.key)}
                   onChange={() => {
+                    let next: string[];
                     if (columns.includes(f.key)) {
                       if (columns.length <= 1) return;
-                      setColumns(columns.filter((c) => c !== f.key));
+                      next = columns.filter((c) => c !== f.key);
                     } else {
-                      setColumns([...columns, f.key]);
+                      next = [...columns, f.key];
                     }
+                    setColumns(next);
+                    saveColumnsPreference(colStorageKey, next);
                   }}
                 />
                 {f.label}
@@ -808,7 +811,10 @@ export default function Records({
             <button
               type="button"
               className="text-button"
-              onClick={() => setColumns(module.columns)}
+              onClick={() => {
+                setColumns(module.columns);
+                saveColumnsPreference(colStorageKey, null);
+              }}
             >
               <RotateCcw size={14} />
               รีเซ็ตค่าเริ่มต้น

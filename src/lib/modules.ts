@@ -380,14 +380,23 @@ export const modules: Module[] = [
     ],
     { path: '/inventory/transactions', immutable: true },
   ),
-  make('software', 'Software', 'IT Management', [
-    f('name', 'Software name', 'text', { required: true }),
-    f('publisher', 'Publisher'),
-    f('version', 'Version'),
-    s('license_model', 'License model', ['Commercial', 'Open source', 'Freeware', 'SaaS']),
-    f('category', 'Category'),
-    f('description', 'Description', 'textarea'),
-  ]),
+  make(
+    'software',
+    'Software',
+    'IT Management',
+    [
+      f('name', 'Software name', 'text', { required: true }),
+      f('publisher', 'Publisher'),
+      f('version', 'Version'),
+      s('license_model', 'License model', ['Commercial', 'Open source', 'Freeware', 'SaaS']),
+      s('purchase_type', 'Purchase type', ['One-time', 'Annual', 'Other']),
+      f('category', 'Category'),
+      f('description', 'Description', 'textarea'),
+    ],
+    {
+      columns: ['name', 'publisher', 'version', 'license_model', 'purchase_type'],
+    },
+  ),
   make('software_installations', 'Software Installations', 'IT Management', [
     r('software_id', 'Software', 'software', true),
     r('asset_id', 'Asset', 'assets', true),
@@ -408,6 +417,7 @@ export const modules: Module[] = [
         ['Perpetual', 'Subscription', 'Per Device', 'Per User', 'Volume'],
         true,
       ),
+      s('purchase_type', 'Purchase type', ['One-time', 'Annual', 'Other']),
       f('purchased_quantity', 'Purchased quantity', 'number', { required: true, min: 1 }),
       d('purchase_date', 'Purchase date'),
       d('expiration_date', 'Expiration date'),
@@ -418,7 +428,14 @@ export const modules: Module[] = [
     {
       path: '/licenses',
       noDelete: true,
-      columns: ['name', 'software_id', 'license_type', 'purchased_quantity', 'expiration_date'],
+      columns: [
+        'name',
+        'software_id',
+        'license_type',
+        'purchase_type',
+        'purchased_quantity',
+        'expiration_date',
+      ],
     },
   ),
   make('license_allocations', 'License Allocations', 'IT Management', [

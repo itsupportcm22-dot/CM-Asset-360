@@ -314,6 +314,9 @@ export const thaiLabels: Record<string, string> = {
   Return: 'คืนเข้าคลัง',
   'Open source': 'โอเพนซอร์ส',
   Freeware: 'ใช้ฟรี',
+  'Purchase type': 'ประเภทการเช่าซื้อ',
+  'One-time': 'ซื้อขาด',
+  Annual: 'ปีต่อปี',
   Perpetual: 'ถาวร',
   Subscription: 'สมัครสมาชิก',
   'Per Device': 'ต่ออุปกรณ์',
@@ -431,6 +434,7 @@ const enumFields = new Set([
   'recurrence',
   'license_model',
   'license_type',
+  'purchase_type',
   'method',
   'approval_status',
   'action',
@@ -577,6 +581,7 @@ const extraHeaders: Record<string, string> = {
   closed_by: 'ผู้ปิดงาน',
   closed_at: 'วันที่ปิดงาน',
   rejection_reason: 'เหตุผลที่ไม่อนุมัติ',
+  purchase_type: 'ประเภทการเช่าซื้อ',
 };
 export function fieldLabel(key: string, fields: { key: string; label: string }[] = []): string {
   return fields.find((f) => f.key === key)?.label ?? extraHeaders[key] ?? key;
@@ -606,7 +611,16 @@ export function storedOption(value: Value, options?: string[]): Value {
   if (typeof value !== 'string' || !options) return value;
   const trimmed = value.trim();
   const lower = trimmed.toLowerCase();
+  const compact = lower.replace(/\s+/g, '');
   return (
-    options.find((o) => o.toLowerCase() === lower || t(o).toLowerCase() === lower) ?? trimmed
+    options.find((o) => {
+      const oLower = o.toLowerCase();
+      const thLower = t(o).toLowerCase();
+      return (
+        oLower === lower ||
+        thLower === lower ||
+        thLower.replace(/\s+/g, '') === compact
+      );
+    }) ?? trimmed
   );
 }

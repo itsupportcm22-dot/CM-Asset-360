@@ -520,6 +520,39 @@ await check('priority alerts, bulk read_alerts, site-scoped dashboard/analytics,
   assert.equal(afterDel.manufacturer_id, null);
 });
 
+await check('software and software_licenses support purchase_type and license_balances exposes it', async () => {
+  const sw = (
+    await db.query(
+      `insert into public.software(name, license_model, purchase_type) values('Adobe CC','SaaS','Annual') returning id, purchase_type`,
+    )
+  ).rows[0];
+  assert.equal(sw.purchase_type, 'Annual');
+
+  const lic = (
+    await db.query(
+      `insert into public.software_licenses(name, software_id, license_type, purchase_type, purchased_quantity)
+       values('Adobe CC Yearly', '${sw.id}', 'Subscription', 'One-time', 5) returning id`,
+    )
+  ).rows[0];
+  const bal = (
+    await db.query(`select purchase_type, available_quantity from public.license_balances where id='${lic.id}'`)
+  ).rows[0];
+  assert.equal(bal.purchase_type, 'One-time');
+  assert.equal(Number(bal.available_quantity), 5);
+
+  await assert.rejects(() =>
+    db.query(
+      `insert into public.software(name, purchase_type) values('Bad SW', 'InvalidType')`,
+    ),
+  );
+  await assert.rejects(() =>
+    db.query(
+      `insert into public.software_licenses(name, software_id, license_type, purchase_type, purchased_quantity)
+       values('Bad Lic', '${sw.id}', 'Perpetual', 'InvalidType', 1)`,
+    ),
+  );
+});
+
 await check('seed data loads in the migrated database', async () => {
   const seedDb = new PGlite();
   await seedDb.exec(bootstrap);
