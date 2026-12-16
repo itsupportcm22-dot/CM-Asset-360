@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   ClipboardCheck,
   QrCode,
@@ -11,6 +11,8 @@ import {
   AlertTriangle,
   XCircle,
   Lock,
+  RotateCcw,
+  StickyNote,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { all, audit, list, localToday, save, saveMany, updateMany } from '../services/data';
@@ -25,6 +27,7 @@ import {
   MetricCard,
   Modal,
   PageHeader,
+  SearchInput,
   StatusBadge,
 } from '../components/ui';
 import { ReferenceSelect } from '../components/RecordForm';
@@ -36,8 +39,15 @@ import type { Row } from '../types/domain';
 export default function Stocktake() {
   const { grants, user } = useAuth();
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const activeSessionId = searchParams.get('session');
+  const setActiveSessionId = (nextId: string | null) => {
+    const next = new URLSearchParams(searchParams);
+    if (nextId) next.set('session', nextId);
+    else next.delete('session');
+    setSearchParams(next, { replace: true });
+  };
   const [createOpen, setCreateOpen] = useState(false);
   const [sessionName, setSessionName] = useState('');
   const [scopeSite, setScopeSite] = useState('');
@@ -45,11 +55,15 @@ export default function Stocktake() {
   const [scopeLocation, setScopeLocation] = useState('');
   const [scanModal, setScanModal] = useState(false);
   const [quickScan, setQuickScan] = useState('');
+  const [tableSearch, setTableSearch] = useState('');
   const quickScanRef = useRef<HTMLInputElement>(null);
   const [filterStatus, setFilterStatus] = useState('');
   const [page, setPage] = useState(0);
   const [printOpen, setPrintOpen] = useState(false);
   const [finalizeOpen, setFinalizeOpen] = useState(false);
+  const [noteItem, setNoteItem] = useState<Row | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const canView = can(grants, 'stocktake_sessions', 'view') || can(grants, 'assets', 'view');
@@ -190,20 +204,22 @@ export default function Stocktake() {
 
   async function markItem(
     item: Row,
-    status: 'Found' | 'Misplaced' | 'Missing',
+    status: 'Pending' | 'Found' | 'Misplaced' | 'Missing',
     notes?: string,
+    silent = false,
   ) {
-    setBusy(true);
+    setBusyItemId(item.id);
     try {
-      const scannedAt = new Date().toISOString();
+      const isPending = status === 'Pending';
+      const scannedAt = isPending ? null : new Date().toISOString();
       const updated = await save(
         'stocktake_items',
         {
           status,
           scanned_at: scannedAt,
-          scanned_by: user?.id ?? null,
+          scanned_by: isPending ? null : (user?.id ?? null),
           found_location_id: status === 'Found' ? (item.expected_location_id ?? null) : null,
-          ...(notes ? { notes } : {}),
+          ...(notes !== undefined ? { notes } : {}),
         },
         item.id,
       );
@@ -213,17 +229,53 @@ export default function Stocktake() {
           prev ? prev.map((row) => (row.id === item.id ? { ...row, ...updated } : row)) : prev,
         );
       }
+      if (!silent) {
+        const asset = itemsQuery.data?.assetMap[String(item.asset_id)];
+        const label =
+          status === 'Pending'
+            ? 'ย้อนกลับเป็นรอตรวจนับ'
+            : status === 'Found'
+              ? 'บันทึกพบตรงตำแหน่ง'
+              : status === 'Misplaced'
+                ? 'บันทึกพบผิดสถานที่'
+                : 'บันทึกไม่พบ / ขาดบัญชี';
+        toast.success(`${label}: ${asset?.code ?? ''}`);
+      }
     } catch (err) {
       toast.error(friendlyError(err));
     } finally {
-      setBusy(false);
+      setBusyItemId(null);
     }
   }
 
-  async function handleScannedAssetId(assetIdOrCode: string): Promise<boolean> {
-    if (!activeSession || activeSession.status === 'Completed' || !itemsQuery.data) return false;
+  async function saveItemNote() {
+    if (!noteItem) return;
+    setBusyItemId(noteItem.id);
+    try {
+      const updated = await save('stocktake_items', { notes: noteDraft.trim() || null }, noteItem.id);
+      if (activeSession?.id) {
+        qc.setQueryData<Row[]>(['stocktake-items', activeSession.id], (prev) =>
+          prev ? prev.map((row) => (row.id === noteItem.id ? { ...row, ...updated } : row)) : prev,
+        );
+      }
+      setNoteItem(null);
+      setNoteDraft('');
+      toast.success('บันทึกหมายเหตุแล้ว');
+    } catch (err) {
+      toast.error(friendlyError(err));
+    } finally {
+      setBusyItemId(null);
+    }
+  }
+
+  async function handleScannedAssetId(
+    assetIdOrCode: string,
+  ): Promise<{ ok: boolean; message: string }> {
+    if (!activeSession || activeSession.status === 'Completed' || !itemsQuery.data) {
+      return { ok: false, message: 'รอบตรวจนับนี้ปิดแล้วหรือไม่พร้อมใช้งาน' };
+    }
     const raw = assetIdOrCode.trim();
-    if (!raw) return false;
+    if (!raw) return { ok: false, message: 'กรุณาระบุรหัสทรัพย์สิน' };
     const lower = raw.toLowerCase();
     const { items, assetMap } = itemsQuery.data;
 
@@ -239,12 +291,14 @@ export default function Stocktake() {
     if (matchedItem) {
       const asset = assetMap[String(matchedItem.asset_id)];
       if (matchedItem.status === 'Misplaced') {
-        toast.info(`รายการนี้บันทึกเป็นพบผิดสถานที่ไว้แล้ว: ${asset?.code} · ${asset?.name}`);
-        return true;
+        const msg = `บันทึกผิดสถานที่ไว้แล้ว: ${asset?.code} · ${asset?.name}`;
+        toast.info(msg);
+        return { ok: true, message: msg };
       }
-      await markItem(matchedItem, 'Found');
-      toast.success(`ตรวจพบแล้ว: ${asset?.code} · ${asset?.name}`);
-      return true;
+      await markItem(matchedItem, 'Found', undefined, true);
+      const msg = `ตรวจพบแล้ว: ${asset?.code} · ${asset?.name}`;
+      toast.success(msg);
+      return { ok: true, message: msg };
     }
 
     // Asset exists in system but outside this session's scope -> record as Misplaced!
@@ -256,8 +310,9 @@ export default function Stocktake() {
     if (outsideAsset) {
       const existingOutside = items.find((item) => item.asset_id === outsideAsset.id);
       if (existingOutside) {
-        toast.info(`รายการนี้ถูกบันทึกไว้ในรอบนี้แล้ว: ${outsideAsset.code} · ${outsideAsset.name}`);
-        return true;
+        const msg = `รายการนี้ถูกบันทึกไว้ในรอบนี้แล้ว: ${outsideAsset.code} · ${outsideAsset.name}`;
+        toast.info(msg);
+        return { ok: true, message: msg };
       }
       setBusy(true);
       try {
@@ -274,18 +329,21 @@ export default function Stocktake() {
         qc.setQueryData<Row[]>(['stocktake-items', activeSession.id], (prev) =>
           prev ? [createdItem, ...prev] : [createdItem],
         );
-        toast.warning(`พบทรัพย์สินผิดสถานที่: ${outsideAsset.code} · ${outsideAsset.name}`);
-        return true;
+        const msg = `พบทรัพย์สินผิดสถานที่: ${outsideAsset.code} · ${outsideAsset.name}`;
+        toast.warning(msg);
+        return { ok: true, message: msg };
       } catch (err) {
-        toast.error(friendlyError(err));
-        return false;
+        const msg = friendlyError(err);
+        toast.error(msg);
+        return { ok: false, message: msg };
       } finally {
         setBusy(false);
       }
     }
 
-    toast.error(`ไม่พบทรัพย์สิน "${raw}" ในทะเบียนระบบ`);
-    return false;
+    const msg = `ไม่พบทรัพย์สิน "${raw}" ในทะเบียนระบบ`;
+    toast.error(msg);
+    return { ok: false, message: msg };
   }
 
   async function finalizeSession() {
@@ -353,7 +411,21 @@ export default function Stocktake() {
     missing: items.filter((i) => i.status === 'Missing').length,
   };
   const checkedCount = counts.found + counts.misplaced + counts.missing;
-  const visibleItems = items.filter((i) => !filterStatus || i.status === filterStatus);
+  const searchNeedle = tableSearch.trim().toLowerCase();
+  const visibleItems = items.filter((i) => {
+    if (filterStatus && i.status !== filterStatus) return false;
+    if (!searchNeedle) return true;
+    const asset = itemsQuery.data?.assetMap[String(i.asset_id)];
+    const loc = itemsQuery.data?.locMap[String(i.expected_location_id ?? '')] ?? '';
+    return [
+      asset?.code,
+      asset?.name,
+      asset?.serial_number,
+      asset?.barcode,
+      loc,
+      i.notes,
+    ].some((v) => v && String(v).toLowerCase().includes(searchNeedle));
+  });
   const PAGE_SIZE = 50;
   const totalPages = Math.max(1, Math.ceil(visibleItems.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages - 1);
@@ -413,14 +485,20 @@ export default function Stocktake() {
                 >
                   {sessionsQuery.data.rows.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.code} · {s.name} ({t(String(s.status))})
+                      {s.code} · {s.name} ({s.status === 'Completed' ? 'ปิดรอบแล้ว' : 'กำลังตรวจนับ'})
                     </option>
                   ))}
                 </select>
               </label>
               {activeSession && (
                 <div className="actions">
-                  <StatusBadge value={activeSession.status} />
+                  <StatusBadge
+                    value={
+                      activeSession.status === 'Completed'
+                        ? 'Stocktake Completed'
+                        : 'Stocktake Open'
+                    }
+                  />
                   {activeSession.status === 'Open' && canUpdate && (
                     <>
                       <button
@@ -485,8 +563,8 @@ export default function Stocktake() {
                       style={{ display: 'flex', gap: 8, flex: 1, minWidth: 260 }}
                       onSubmit={(e) => {
                         e.preventDefault();
-                        void handleScannedAssetId(quickScan).then((ok) => {
-                          if (ok) setQuickScan('');
+                        void handleScannedAssetId(quickScan).then((res) => {
+                          if (res.ok) setQuickScan('');
                           quickScanRef.current?.focus();
                         });
                       }}
@@ -504,9 +582,18 @@ export default function Stocktake() {
                       </button>
                     </form>
                   )}
+                  <SearchInput
+                    ariaLabel="ค้นหารายการในตารางตรวจนับ"
+                    placeholder="ค้นหารหัส ชื่อ S/N หรือสถานที่…"
+                    value={tableSearch}
+                    onChange={(val) => {
+                      setTableSearch(val);
+                      setPage(0);
+                    }}
+                  />
                   <select
                     aria-label="กรองตามผลตรวจนับ"
-                    style={{ width: 200 }}
+                    className="toolbar-select"
                     value={filterStatus}
                     onChange={(e) => {
                       setFilterStatus(e.target.value);
@@ -544,7 +631,20 @@ export default function Stocktake() {
                 ) : itemsQuery.isError ? (
                   <ErrorState retry={() => void itemsQuery.refetch()} />
                 ) : !visibleItems.length ? (
-                  <EmptyState text="ไม่มีรายการในสถานะนี้" />
+                  <EmptyState text="ไม่มีรายการที่ตรงกับเงื่อนไขที่เลือก">
+                    {(filterStatus || tableSearch) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFilterStatus('');
+                          setTableSearch('');
+                          setPage(0);
+                        }}
+                      >
+                        ล้างตัวกรอง
+                      </button>
+                    )}
+                  </EmptyState>
                 ) : (
                   <div className="table-scroll">
                     <table>
@@ -582,14 +682,14 @@ export default function Stocktake() {
                                   <div className="actions">
                                     <button
                                       type="button"
-                                      disabled={busy || item.status === 'Found'}
+                                      disabled={busy || busyItemId === item.id || item.status === 'Found'}
                                       onClick={() => void markItem(item, 'Found')}
                                     >
                                       พบแล้ว
                                     </button>
                                     <button
                                       type="button"
-                                      disabled={busy || item.status === 'Misplaced'}
+                                      disabled={busy || busyItemId === item.id || item.status === 'Misplaced'}
                                       onClick={() =>
                                         void markItem(item, 'Misplaced', 'พบผิดสถานที่ระหว่างตรวจนับ')
                                       }
@@ -598,14 +698,44 @@ export default function Stocktake() {
                                     </button>
                                     <button
                                       type="button"
-                                      disabled={busy || item.status === 'Missing'}
+                                      disabled={busy || busyItemId === item.id || item.status === 'Missing'}
                                       onClick={() => void markItem(item, 'Missing')}
                                     >
                                       ไม่พบ
                                     </button>
+                                    {item.status !== 'Pending' && (
+                                      <button
+                                        type="button"
+                                        className="icon-button"
+                                        aria-label="ย้อนกลับเป็นรอตรวจนับ"
+                                        title="ย้อนกลับเป็นรอตรวจนับ"
+                                        disabled={busy || busyItemId === item.id}
+                                        onClick={() => void markItem(item, 'Pending')}
+                                      >
+                                        <RotateCcw size={14} />
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="icon-button"
+                                      aria-label="เพิ่มหรือแก้ไขหมายเหตุ"
+                                      title={item.notes ? `หมายเหตุ: ${String(item.notes)}` : 'เพิ่มหมายเหตุ'}
+                                      disabled={busy || busyItemId === item.id}
+                                      onClick={() => {
+                                        setNoteItem(item);
+                                        setNoteDraft(String(item.notes ?? ''));
+                                      }}
+                                    >
+                                      <StickyNote size={14} />
+                                    </button>
                                   </div>
                                 ) : (
                                   <span className="muted">{item.notes ?? '—'}</span>
+                                )}
+                                {activeSession.status === 'Open' && item.notes && (
+                                  <small className="muted" style={{ display: 'block', marginTop: 4 }}>
+                                    หมายเหตุ: {String(item.notes)}
+                                  </small>
                                 )}
                               </td>
                             </tr>
@@ -701,8 +831,58 @@ export default function Stocktake() {
         <Scanner
           continuous
           onClose={() => setScanModal(false)}
-          onDetectAssetId={(id) => void handleScannedAssetId(id)}
+          onDetectAssetId={(id) => handleScannedAssetId(id)}
         />
+      )}
+
+      {activeSession?.status === 'Open' && canUpdate && !scanModal && (
+        <button
+          type="button"
+          className="primary stocktake-fab no-print"
+          aria-label="เปิดกล้องสแกนตรวจนับ"
+          onClick={() => setScanModal(true)}
+        >
+          <QrCode size={18} />
+          สแกน QR
+        </button>
+      )}
+
+      {noteItem && (
+        <Modal
+          title="หมายเหตุรายการตรวจนับ"
+          size="sm"
+          busy={busyItemId === noteItem.id}
+          onClose={() => setNoteItem(null)}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveItemNote();
+            }}
+          >
+            <label>
+              หมายเหตุเพิ่มเติม (เช่น ส่งซ่อมอยู่ / ย้ายไปอีกห้อง)
+              <textarea
+                rows={3}
+                value={noteDraft}
+                onChange={(e) => setNoteDraft(e.target.value)}
+                placeholder="ระบุรายละเอียดที่พบหน้างาน…"
+              />
+            </label>
+            <div className="form-actions">
+              <button
+                type="button"
+                disabled={busyItemId === noteItem.id}
+                onClick={() => setNoteItem(null)}
+              >
+                ยกเลิก
+              </button>
+              <button type="submit" className="primary" disabled={busyItemId === noteItem.id}>
+                {busyItemId === noteItem.id ? 'กำลังบันทึก…' : 'บันทึกหมายเหตุ'}
+              </button>
+            </div>
+          </form>
+        </Modal>
       )}
 
       {printOpen && activeSession && itemsQuery.data && (

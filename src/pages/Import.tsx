@@ -1,9 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { Upload, Download, Sparkles, FileSpreadsheet, Square } from 'lucide-react';
+import {
+  Upload,
+  Download,
+  Sparkles,
+  FileSpreadsheet,
+  Square,
+  ChevronDown,
+  ArrowRight,
+  X,
+} from 'lucide-react';
 import { toast } from 'sonner';
-import { PageHeader, EmptyState, StatusBadge } from '../components/ui';
+import { PageHeader, EmptyState, StatusBadge, ConfirmDialog } from '../components/ui';
 import { byKey } from '../lib/modules';
 import { schemaFor } from '../lib/validation';
 import { all, save, saveMany } from '../services/data';
@@ -82,14 +91,23 @@ export default function Import() {
   const [autoCreateSoftware, setAutoCreateSoftware] = useState(true);
   const [updateExistingByCode, setUpdateExistingByCode] = useState(false);
   const [rows, setRows] = useState<Record<string, Value>[]>([]);
+  const [fileName, setFileName] = useState('');
+  const [sheetNames, setSheetNames] = useState<string[]>([]);
+  const [activeSheet, setActiveSheet] = useState('');
+  const workbookRef = useRef<import('xlsx').WorkBook | null>(null);
   const [mapping, setMapping] = useState<Record<string, string>>({});
+  const [showAllFields, setShowAllFields] = useState(false);
+  const [pendingSwitch, setPendingSwitch] = useState<ImportableModuleKey | null>(null);
   const [validated, setValidated] = useState<ImportRow[]>([]);
   const [previewFilter, setPreviewFilter] = useState<PreviewFilter>('all');
+  const [parsing, setParsing] = useState(false);
+  const [validating, setValidating] = useState(false);
   const [busy, setBusy] = useState(false);
   const [running, setRunning] = useState(false);
   const cancelRef = useRef(false);
   const [progress, setProgress] = useState({ done: 0, total: 0 });
   const [result, setResult] = useState('');
+  const [importedDone, setImportedDone] = useState(false);
   const [previewPage, setPreviewPage] = useState(0);
   const [dragging, setDragging] = useState(false);
 
@@ -153,15 +171,35 @@ export default function Import() {
   const supportsUpdateByCode =
     fields.some((f) => f.key === 'code') && can(grants, moduleKey, 'update');
 
-  function selectModule(nextKey: ImportableModuleKey) {
-    setModuleKey(nextKey);
+  function clearUploadedFile() {
     setRows([]);
+    setFileName('');
+    setSheetNames([]);
+    setActiveSheet('');
+    workbookRef.current = null;
+    setMapping({});
     setValidated([]);
     setResult('');
+    setImportedDone(false);
     setProgress({ done: 0, total: 0 });
     setPreviewPage(0);
     setPreviewFilter('all');
+  }
+
+  function applyModuleSwitch(nextKey: ImportableModuleKey) {
+    setModuleKey(nextKey);
+    clearUploadedFile();
+    setShowAllFields(false);
     setSearchParams(nextKey === 'assets' ? {} : { module: nextKey }, { replace: true });
+  }
+
+  function selectModule(nextKey: ImportableModuleKey) {
+    if (nextKey === moduleKey) return;
+    if (rows.length > 0 && !importedDone) {
+      setPendingSwitch(nextKey);
+      return;
+    }
+    applyModuleSwitch(nextKey);
   }
 
   async function downloadTemplate(targetKey: ImportableModuleKey) {
@@ -187,12 +225,42 @@ export default function Import() {
     }
   }
 
+  async function loadSheet(wb: import('xlsx').WorkBook, sheetName: string) {
+    const XLSX = await import('xlsx');
+    const values = XLSX.utils.sheet_to_json<Record<string, Value>>(wb.Sheets[sheetName], {
+      defval: '',
+      raw: false,
+      dateNF: 'yyyy-mm-dd',
+    });
+    if (!values.length) {
+      toast.warning(`ชีต "${sheetName}" ไม่มีแถวข้อมูลสำหรับนำเข้า`);
+      setRows([]);
+      setValidated([]);
+      setActiveSheet(sheetName);
+      return;
+    }
+    if (values.length > 5000) throw new Error('นำเข้าได้สูงสุด 5,000 แถวต่อไฟล์');
+    const fileHeaders = Object.keys(values[0] ?? {});
+    const smartMap = buildSmartMapping(fileHeaders, fields);
+    setActiveSheet(sheetName);
+    setRows(values);
+    setMapping(smartMap);
+    setValidated([]);
+    setResult('');
+    setImportedDone(false);
+    setProgress({ done: 0, total: 0 });
+    setPreviewPage(0);
+    setPreviewFilter('all');
+    await validate(values, smartMap);
+  }
+
   async function upload(file: File) {
     if (file.size > 10 * 1024 * 1024) {
       toast.error('ไฟล์ต้องมีขนาดไม่เกิน 10 MB');
       return;
     }
     setBusy(true);
+    setParsing(true);
     try {
       const XLSX = await import('xlsx');
       const csv = file.name.toLowerCase().endsWith('.csv');
@@ -201,41 +269,32 @@ export default function Import() {
         cellDates: false,
         dateNF: 'yyyy-mm-dd',
       });
-      const values = XLSX.utils.sheet_to_json<Record<string, Value>>(
-        workbook.Sheets[workbook.SheetNames[0]],
-        { defval: '', raw: false, dateNF: 'yyyy-mm-dd' },
-      );
-      if (!values.length) {
-        toast.warning('ไฟล์นี้ไม่มีแถวข้อมูลสำหรับนำเข้า');
-        setRows([]);
-        setValidated([]);
-        return;
-      }
-      if (values.length > 5000) throw new Error('นำเข้าได้สูงสุด 5,000 แถวต่อไฟล์');
-      const fileHeaders = Object.keys(values[0] ?? {});
-      setRows(values);
-      setMapping(buildSmartMapping(fileHeaders, fields));
-      setValidated([]);
-      setResult('');
-      setProgress({ done: 0, total: 0 });
-      setPreviewPage(0);
-      setPreviewFilter('all');
+      workbookRef.current = workbook;
+      setFileName(file.name);
+      setSheetNames(workbook.SheetNames);
+      setParsing(false);
+      await loadSheet(workbook, workbook.SheetNames[0]);
     } catch (e) {
       toast.error(friendlyError(e));
     } finally {
+      setParsing(false);
       setBusy(false);
     }
   }
 
-  async function validate() {
+  async function validate(
+    sourceRows: Record<string, Value>[] = rows,
+    sourceMapping: Record<string, string> = mapping,
+  ) {
     setBusy(true);
+    setValidating(true);
     setPreviewPage(0);
     setPreviewFilter('all');
     try {
       // Pre-load ONLY mapped master lookup tables (plus sites if assets department_id is mapped for site/company derivation).
-      const mappedRefFields = fields.filter((f) => f.ref && Boolean(mapping[f.key]));
+      const mappedRefFields = fields.filter((f) => f.ref && Boolean(sourceMapping[f.key]));
       const uniqueRefs = new Set<string>(mappedRefFields.map((f) => f.ref!));
-      if (moduleKey === 'assets' && (mapping.department_id || mapping.site_id)) {
+      if (moduleKey === 'assets' && (sourceMapping.department_id || sourceMapping.site_id)) {
         uniqueRefs.add('sites');
       }
       const lookupByRef: Record<string, Row[]> = {};
@@ -303,7 +362,7 @@ export default function Import() {
       const seenCodes = new Set<string>();
       const schema = schemaFor(activeModule);
       setValidated(
-        rows.map((row, index) => {
+        sourceRows.map((row, index) => {
           const refErrors: string[] = [];
           const values: Record<string, Value> = {};
           const rawByField: Record<string, string> = {};
@@ -313,16 +372,16 @@ export default function Import() {
           let note: string | undefined;
 
           // Peek code first so update-existing mode knows whether this row targets an existing record.
-          const rawCode = mapping.code ? String(row[mapping.code] ?? '').trim() : '';
+          const rawCode = sourceMapping.code ? String(row[sourceMapping.code] ?? '').trim() : '';
           const matchedExisting =
             supportsUpdateByCode && updateExistingByCode && rawCode
               ? existingByCode.get(rawCode.toLowerCase())
               : undefined;
 
           for (const f of fields) {
-            const isMapped = Boolean(mapping[f.key]);
+            const isMapped = Boolean(sourceMapping[f.key]);
             const rawVal = isMapped
-              ? (row[mapping[f.key]] ?? '')
+              ? (row[sourceMapping[f.key]] ?? '')
               : f.key === 'status' && moduleKey === 'assets' && !matchedExisting
                 ? 'received'
                 : '';
@@ -446,6 +505,7 @@ export default function Import() {
     } catch (e) {
       toast.error(friendlyError(e));
     } finally {
+      setValidating(false);
       setBusy(false);
     }
   }
@@ -598,6 +658,7 @@ export default function Import() {
     }
 
     setValidated(next);
+    setImportedDone(success > 0);
     const updateNote = updated ? ` (อัปเดตเดิม ${updated} แถว)` : '';
     const swNote = createdSoftwareCount ? ` · สร้างซอฟต์แวร์ใหม่อัตโนมัติ ${createdSoftwareCount} รายการ` : '';
     const cancelNote = cancelRef.current ? ' (หยุดกลางคันโดยผู้ใช้)' : '';
@@ -614,6 +675,11 @@ export default function Import() {
   const invalidCount = validated.filter((r) => r.state === 'invalid' || r.state === 'failed').length;
   const importedCount = validated.filter((r) => r.state === 'imported').length;
 
+  const primaryFields = fields.filter((f) => f.required || Boolean(mapping[f.key]));
+  const unmappedOptionalFields = fields.filter((f) => !f.required && !mapping[f.key]);
+  const displayedFields =
+    showAllFields || fields.length <= 10 ? fields : primaryFields.length ? primaryFields : fields;
+
   const totalPages = Math.max(1, Math.ceil(previewRows.length / 50));
 
   return (
@@ -621,7 +687,7 @@ export default function Import() {
       <PageHeader
         title="นำเข้าข้อมูลจาก Excel / CSV"
         description="ดาวน์โหลดเทมเพลตพร้อมคำแนะนำ → กรอกข้อมูลทีละจำนวนมาก → ตรวจสอบและนำเข้าอัตโนมัติ"
-        breadcrumbs={[{ label: 'จัดการข้อมูล' }, { label: 'นำเข้าข้อมูล (Excel)' }]}
+        breadcrumbs={[{ label: 'จัดการทรัพย์สิน' }, { label: 'นำเข้าข้อมูล (Excel)' }]}
       >
         <button type="button" onClick={() => void downloadTemplate(moduleKey)} disabled={busy}>
           <Download size={16} />
@@ -644,65 +710,72 @@ export default function Import() {
               ))}
             </select>
           </label>
-          {(allowedModules.includes('departments') ||
-            allowedModules.includes('software') ||
-            allowedModules.includes('software_licenses')) && (
-            <div className="actions" style={{ alignSelf: 'flex-end', flexWrap: 'wrap' }}>
-              {allowedModules.includes('departments') && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  className={moduleKey === 'departments' ? 'primary' : undefined}
-                  onClick={() => selectModule('departments')}
-                >
-                  <FileSpreadsheet size={15} />
-                  แผนก
-                </button>
-              )}
-              {allowedModules.includes('software') && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  className={moduleKey === 'software' ? 'primary' : undefined}
-                  onClick={() => selectModule('software')}
-                >
-                  <FileSpreadsheet size={15} />
-                  ซอฟต์แวร์
-                </button>
-              )}
-              {allowedModules.includes('software_licenses') && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  className={moduleKey === 'software_licenses' ? 'primary' : undefined}
-                  onClick={() => selectModule('software_licenses')}
-                >
-                  <FileSpreadsheet size={15} />
-                  ไลเซนส์ (สิทธิ์ใช้งาน)
-                </button>
-              )}
-              {allowedModules.includes('software_installations') && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  className={moduleKey === 'software_installations' ? 'primary' : undefined}
-                  onClick={() => selectModule('software_installations')}
-                >
-                  การติดตั้งซอฟต์แวร์
-                </button>
-              )}
-              {allowedModules.includes('license_allocations') && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  className={moduleKey === 'license_allocations' ? 'primary' : undefined}
-                  onClick={() => selectModule('license_allocations')}
-                >
-                  การจัดสรรสิทธิ์
-                </button>
-              )}
-            </div>
-          )}
+          <div className="actions" style={{ alignSelf: 'flex-end', flexWrap: 'wrap' }}>
+            {allowedModules.includes('assets') && (
+              <button
+                type="button"
+                disabled={busy}
+                className={moduleKey === 'assets' ? 'primary' : undefined}
+                onClick={() => selectModule('assets')}
+              >
+                <FileSpreadsheet size={15} />
+                ทรัพย์สิน
+              </button>
+            )}
+            {allowedModules.includes('departments') && (
+              <button
+                type="button"
+                disabled={busy}
+                className={moduleKey === 'departments' ? 'primary' : undefined}
+                onClick={() => selectModule('departments')}
+              >
+                <FileSpreadsheet size={15} />
+                แผนก
+              </button>
+            )}
+            {allowedModules.includes('software') && (
+              <button
+                type="button"
+                disabled={busy}
+                className={moduleKey === 'software' ? 'primary' : undefined}
+                onClick={() => selectModule('software')}
+              >
+                <FileSpreadsheet size={15} />
+                ซอฟต์แวร์
+              </button>
+            )}
+            {allowedModules.includes('software_licenses') && (
+              <button
+                type="button"
+                disabled={busy}
+                className={moduleKey === 'software_licenses' ? 'primary' : undefined}
+                onClick={() => selectModule('software_licenses')}
+              >
+                <FileSpreadsheet size={15} />
+                สิทธิ์ใช้งานซอฟต์แวร์
+              </button>
+            )}
+            {allowedModules.includes('software_installations') && (
+              <button
+                type="button"
+                disabled={busy}
+                className={moduleKey === 'software_installations' ? 'primary' : undefined}
+                onClick={() => selectModule('software_installations')}
+              >
+                การติดตั้งซอฟต์แวร์
+              </button>
+            )}
+            {allowedModules.includes('license_allocations') && (
+              <button
+                type="button"
+                disabled={busy}
+                className={moduleKey === 'license_allocations' ? 'primary' : undefined}
+                onClick={() => selectModule('license_allocations')}
+              >
+                การจัดสรรสิทธิ์
+              </button>
+            )}
+          </div>
         </div>
 
         {MODULE_IMPORT_HINTS[moduleKey] && (
@@ -779,9 +852,15 @@ export default function Import() {
           }}
         >
           <Upload size={20} />
-          <span>1. อัปโหลดไฟล์ Excel (.xlsx, .xls) หรือ CSV สำหรับ &ldquo;{activeModule.title}&rdquo;</span>
+          <span>
+            {parsing
+              ? 'กำลังอ่านไฟล์…'
+              : fileName
+                ? `ไฟล์ที่เลือก: ${fileName} (คลิกหรือวางไฟล์ใหม่เพื่อเปลี่ยน)`
+                : `1. อัปโหลดไฟล์ Excel (.xlsx, .xls) หรือ CSV สำหรับ “${activeModule.title}”`}
+          </span>
           <small className="muted">
-            รองรับหัวคอลัมน์ภาษาไทย/อังกฤษ และใส่ชื่อหรือรหัสของซอฟต์แวร์ ไลเซนส์ ทรัพย์สิน พนักงาน แผนก ผู้ขายได้โดยตรง (ไม่ต้องใช้ UUID)
+            รองรับหัวคอลัมน์ภาษาไทย/อังกฤษ และใส่ชื่อหรือรหัสของซอฟต์แวร์ สิทธิ์ใช้งาน ทรัพย์สิน พนักงาน แผนก ผู้ขายได้โดยตรง (ไม่ต้องใช้ UUID)
           </small>
           <input
             disabled={busy}
@@ -795,15 +874,75 @@ export default function Import() {
             }}
           />
         </label>
+        {fileName && (
+          <div className="actions" style={{ marginBottom: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <span className="badge blue">
+              <FileSpreadsheet size={13} style={{ marginRight: 4 }} />
+              {fileName} · {rows.length.toLocaleString('th-TH')} แถว
+            </span>
+            {sheetNames.length > 1 && (
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, margin: 0 }}>
+                <span className="muted">เลือกชีต:</span>
+                <select
+                  aria-label="เลือกชีตในไฟล์ Excel"
+                  value={activeSheet}
+                  disabled={busy}
+                  style={{ width: 'auto', marginTop: 0 }}
+                  onChange={async (e) => {
+                    if (!workbookRef.current) return;
+                    setBusy(true);
+                    try {
+                      await loadSheet(workbookRef.current, e.target.value);
+                    } catch (err) {
+                      toast.error(friendlyError(err));
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  {sheetNames.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <button type="button" disabled={busy} onClick={clearUploadedFile}>
+              <X size={14} />
+              ล้างไฟล์
+            </button>
+          </div>
+        )}
         <p className="muted">
-          รองรับวันที่รูปแบบ YYYY-MM-DD หรือ DD/MM/YYYY (ทั้ง ค.ศ. และ พ.ศ.) · ตัวเลขมีเครื่องหมายจุลภาคได้ · นำเข้าแผ่นงานแรก สูงสุด 5,000 แถว / 10 MB
+          รองรับวันที่รูปแบบ YYYY-MM-DD หรือ DD/MM/YYYY (ทั้ง ค.ศ. และ พ.ศ.) · ตัวเลขมีเครื่องหมายจุลภาคได้ · สูงสุด 5,000 แถว / 10 MB
         </p>
 
         {rows.length > 0 && (
           <>
-            <h2 style={{ marginTop: 20 }}>2. จับคู่คอลัมน์ ({rows.length} แถว)</h2>
+            <div className="section-heading" style={{ marginTop: 20 }}>
+              <h2>2. จับคู่คอลัมน์ ({rows.length.toLocaleString('th-TH')} แถว)</h2>
+              {fields.length > 10 && unmappedOptionalFields.length > 0 && (
+                <button
+                  type="button"
+                  aria-expanded={showAllFields}
+                  onClick={() => setShowAllFields((v) => !v)}
+                >
+                  <ChevronDown
+                    size={15}
+                    style={{
+                      transform: showAllFields ? 'rotate(180deg)' : 'none',
+                      transition: 'transform 0.15s',
+                    }}
+                  />
+                  {showAllFields
+                    ? 'ซ่อนฟิลด์เสริมที่ไม่ได้จับคู่'
+                    : `แสดงฟิลด์เพิ่มเติมที่ยังไม่จับคู่ (+${unmappedOptionalFields.length})`}
+                </button>
+              )}
+            </div>
             <div className="form-grid">
-              {fields.map((f) => (
+              {displayedFields.map((f) => (
                 <label key={f.key}>
                   {f.label}
                   {f.required ? <span className="required"> *</span> : ''}
@@ -822,7 +961,12 @@ export default function Import() {
                 </label>
               ))}
             </div>
-            <div className="form-actions">
+            <div className="form-actions" style={{ flexWrap: 'wrap' }}>
+              {!validated.length && !validating && (
+                <span className="muted" style={{ marginRight: 'auto', alignSelf: 'center' }}>
+                  มีการเปลี่ยนการจับคู่ — กรุณากด “ตรวจสอบ” ก่อนนำเข้า
+                </span>
+              )}
               <button
                 type="button"
                 disabled={!validated.length || busy}
@@ -861,7 +1005,7 @@ export default function Import() {
                 ดาวน์โหลดผลทุกแถว
               </button>
               <button type="button" onClick={() => void validate()} disabled={busy}>
-                ตรวจสอบ {rows.length} แถว
+                {validating ? 'กำลังตรวจสอบ…' : `ตรวจสอบ ${rows.length.toLocaleString('th-TH')} แถว`}
               </button>
               {running && (
                 <button
@@ -880,12 +1024,11 @@ export default function Import() {
                 className="primary"
                 onClick={() => void run()}
                 disabled={busy || validCount === 0 || !can(grants, moduleKey, 'create')}
+                title={!validated.length ? 'กรุณาตรวจสอบข้อมูลก่อนนำเข้า' : undefined}
               >
-                {busy
-                  ? progress.total
-                    ? `กำลังนำเข้า (${progress.done}/${progress.total})…`
-                    : 'กำลังตรวจสอบ…'
-                  : 'นำเข้าแถวที่ถูกต้อง'}
+                {running
+                  ? `กำลังนำเข้า (${progress.done}/${progress.total})…`
+                  : `นำเข้าแถวที่ถูกต้อง${validCount > 0 ? ` (${validCount.toLocaleString('th-TH')})` : ''}`}
               </button>
             </div>
             {progress.total > 0 && (
@@ -901,7 +1044,17 @@ export default function Import() {
                 />
               </div>
             )}
-            {result && <p role="status">{result}</p>}
+            {result && (
+              <div className="notice" role="status" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                <span>{result}</span>
+                {importedDone && (
+                  <Link className="button primary" to={activeModule.path}>
+                    ดูรายการใน{activeModule.title}
+                    <ArrowRight size={15} />
+                  </Link>
+                )}
+              </div>
+            )}
 
             {validated.length > 0 && (
               <div className="actions" style={{ marginTop: 12, marginBottom: 10, flexWrap: 'wrap' }}>
@@ -943,66 +1096,85 @@ export default function Import() {
               </div>
             )}
 
-            <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>แถว</th>
-                    <th>รายการ</th>
-                    <th>สถานะ</th>
-                    <th>รายละเอียด</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {previewRows
-                    .slice(previewPage * 50, (previewPage + 1) * 50)
-                    .map((r) => (
-                      <tr key={r.index}>
-                        <td>{r.index}</td>
-                        <td>{r.label}</td>
-                        <td>
-                          <StatusBadge
-                            value={
-                              r.state === 'imported'
-                                ? 'Import Done'
-                                : r.state === 'valid'
-                                  ? 'Import Ready'
-                                  : r.state === 'invalid' || r.state === 'failed'
-                                    ? 'Import Invalid'
-                                    : 'Import Pending'
-                            }
-                          />
-                        </td>
-                        <td>{r.message ?? (r.errors.join('; ') || r.note || 'ข้อมูลถูกต้อง')}</td>
-                      </tr>
-                    ))}
-                </tbody>
-              </table>
-            </div>
-            <div className="pagination">
-              <span>
-                หน้า {previewPage + 1} จาก {totalPages}
-              </span>
-              <div className="actions">
-                <button
-                  type="button"
-                  disabled={previewPage === 0}
-                  onClick={() => setPreviewPage(previewPage - 1)}
-                >
-                  แถวก่อนหน้า
-                </button>
-                <button
-                  type="button"
-                  disabled={(previewPage + 1) * 50 >= previewRows.length}
-                  onClick={() => setPreviewPage(previewPage + 1)}
-                >
-                  แถวถัดไป
-                </button>
+            {previewRows.length === 0 ? (
+              <EmptyState text="ไม่มีแถวข้อมูลในสถานะที่เลือก" />
+            ) : (
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>แถว</th>
+                      <th>รายการ</th>
+                      <th>สถานะ</th>
+                      <th>รายละเอียด</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {previewRows
+                      .slice(previewPage * 50, (previewPage + 1) * 50)
+                      .map((r) => (
+                        <tr key={r.index}>
+                          <td>{r.index}</td>
+                          <td>{r.label}</td>
+                          <td>
+                            <StatusBadge
+                              value={
+                                r.state === 'imported'
+                                  ? 'Import Done'
+                                  : r.state === 'valid'
+                                    ? 'Import Ready'
+                                    : r.state === 'invalid' || r.state === 'failed'
+                                      ? 'Import Invalid'
+                                      : 'Import Pending'
+                              }
+                            />
+                          </td>
+                          <td>{r.message ?? (r.errors.join('; ') || r.note || 'ข้อมูลถูกต้อง')}</td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
               </div>
-            </div>
+            )}
+            {totalPages > 1 && (
+              <div className="pagination">
+                <span>
+                  หน้า {previewPage + 1} จาก {totalPages}
+                </span>
+                <div className="actions">
+                  <button
+                    type="button"
+                    disabled={previewPage === 0}
+                    onClick={() => setPreviewPage(previewPage - 1)}
+                  >
+                    ก่อนหน้า
+                  </button>
+                  <button
+                    type="button"
+                    disabled={(previewPage + 1) * 50 >= previewRows.length}
+                    onClick={() => setPreviewPage(previewPage + 1)}
+                  >
+                    ถัดไป
+                  </button>
+                </div>
+              </div>
+            )}
           </>
         )}
       </section>
+      {pendingSwitch && (
+        <ConfirmDialog
+          title="เปลี่ยนประเภทข้อมูลที่จะนำเข้า?"
+          message={`ไฟล์ "${fileName}" ที่อัปโหลดไว้จะถูกล้างออกหากเปลี่ยนไปนำเข้า "${byKey[pendingSwitch].title}"`}
+          confirmLabel="เปลี่ยนประเภท"
+          onClose={() => setPendingSwitch(null)}
+          onConfirm={() => {
+            const target = pendingSwitch;
+            setPendingSwitch(null);
+            applyModuleSwitch(target);
+          }}
+        />
+      )}
     </>
   );
 }

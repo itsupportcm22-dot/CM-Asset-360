@@ -125,6 +125,8 @@ export function EmployeeClearance({ employee }: { employee: Row }) {
         <ConfirmDialog
           title="ยืนยันรับคืนทรัพย์สินเข้าคลัง?"
           message={`รับคืน ${returningAsset.code} · ${returningAsset.name} จาก ${employee.name} สถานะจะเปลี่ยนเป็น "อยู่ในคลัง"`}
+          tone="primary"
+          confirmLabel="รับคืนเข้าคลัง"
           busy={busy}
           onClose={() => setReturningAsset(null)}
           onConfirm={async () => {

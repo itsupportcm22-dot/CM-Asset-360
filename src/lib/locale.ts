@@ -244,6 +244,9 @@ export const thaiLabels: Record<string, string> = {
   Cancelled: 'ยกเลิก',
   Open: 'เปิดงาน',
   Completed: 'ซ่อมเสร็จ',
+  'Stocktake Open': 'กำลังตรวจนับ',
+  'Stocktake Completed': 'ปิดรอบแล้ว',
+  'Discovery Pending': 'รอตรวจสอบ',
   Verified: 'ตรวจรับแล้ว',
   Low: 'ต่ำ',
   Medium: 'ปานกลาง',
@@ -446,9 +449,76 @@ const moneyFields = new Set([
   'unit_price',
   'unit_cost',
 ]);
+const moduleThaiNames: Record<string, string> = {
+  companies: 'บริษัท',
+  sites: 'สาขา',
+  buildings: 'อาคาร',
+  locations: 'สถานที่',
+  departments: 'แผนก',
+  employees: 'พนักงาน',
+  asset_categories: 'หมวดหมู่ทรัพย์สิน',
+  asset_subcategories: 'หมวดหมู่ย่อย',
+  brands: 'ยี่ห้อ',
+  manufacturers: 'ผู้ผลิต',
+  asset_models: 'รุ่น',
+  maintenance_categories: 'หมวดหมู่งานซ่อม',
+  units: 'หน่วยนับ',
+  status_values: 'รายการสถานะ',
+  priorities: 'ระดับความเร่งด่วน',
+  vendors: 'ผู้ขายและผู้ให้บริการ',
+  assets: 'ทะเบียนทรัพย์สิน',
+  asset_assignments: 'การมอบหมายทรัพย์สิน',
+  asset_movements: 'การเคลื่อนย้ายทรัพย์สิน',
+  maintenance_requests: 'รายการแจ้งซ่อม',
+  work_orders: 'ใบงานซ่อม',
+  pm_plans: 'แผนบำรุงรักษา (PM)',
+  pm_schedule: 'ตารางบำรุงรักษา',
+  spare_parts: 'คลังอะไหล่',
+  inventory_transactions: 'รายการเคลื่อนไหวสต็อก',
+  software: 'ซอฟต์แวร์',
+  software_installations: 'การติดตั้งซอฟต์แวร์',
+  software_licenses: 'สิทธิ์ใช้งานซอฟต์แวร์',
+  license_allocations: 'การจัดสรรสิทธิ์ใช้งาน',
+  purchase_records: 'ข้อมูลการจัดซื้อ',
+  contracts: 'สัญญา',
+  warranties: 'การรับประกัน',
+  depreciation_records: 'ค่าเสื่อมราคา',
+  asset_disposals: 'การจำหน่ายทรัพย์สิน',
+  stocktake_sessions: 'รอบตรวจนับทรัพย์สิน',
+  stocktake_items: 'รายการตรวจนับทรัพย์สิน',
+  lan_discovery: 'สแกนเครือข่าย LAN',
+  profiles: 'ผู้ใช้งานระบบ',
+  roles: 'บทบาทและสิทธิ์',
+  role_permissions: 'สิทธิ์ตามบทบาท',
+  system_settings: 'ตั้งค่าระบบ',
+  audit_logs: 'ประวัติการใช้งานระบบ',
+  notifications: 'การแจ้งเตือน',
+  attachments: 'ไฟล์แนบ',
+  auth: 'การยืนยันตัวตน',
+  backup: 'สำรองข้อมูล',
+  agent_ingest: 'รับข้อมูลสเปคอัตโนมัติ',
+};
+export function moduleLabel(key: string): string {
+  return moduleThaiNames[key] ?? t(key);
+}
 export function displayValue(key: string, value: unknown, module?: string): string {
   if (value === null || value === undefined || value === '') return '—';
   if (typeof value === 'boolean') return value ? 'ใช่' : 'ไม่ใช่';
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value, null, 2);
+    } catch {
+      return String(value);
+    }
+  }
+  if (module === 'audit_logs' && key === 'module') return moduleLabel(String(value));
+  if (module === 'stocktake_sessions' && key === 'status') {
+    if (value === 'Open') return t('Stocktake Open');
+    if (value === 'Completed') return t('Stocktake Completed');
+  }
+  if (module === 'lan_discovery' && key === 'status' && value === 'Pending') {
+    return t('Discovery Pending');
+  }
   if (
     key.endsWith('_date') ||
     [

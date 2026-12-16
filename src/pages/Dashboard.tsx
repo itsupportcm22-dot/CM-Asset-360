@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { addDays, format } from 'date-fns';
 import {
   ArrowRight,
@@ -79,17 +79,56 @@ const alertMetricKeys = [
   'License Expiring',
 ] as const;
 
-const metricMeta: Record<string, { to?: string; warnWhenPositive?: boolean; dangerWhenPositive?: boolean }> = {
-  'Total Assets': { to: '/assets' },
-  'Active Assets': { to: '/assets?status=active' },
-  'Assigned Assets': { to: '/assets?status=assigned' },
-  'Under Maintenance': { to: '/assets?status=under+maintenance', warnWhenPositive: true },
-  'Open Requests': { to: '/maintenance/requests', warnWhenPositive: true },
-  'Open Work Orders': { to: '/maintenance/work-orders', warnWhenPositive: true },
-  'Overdue PM': { to: '/maintenance/calendar', dangerWhenPositive: true },
-  'Low Stock': { to: '/inventory/low-stock', dangerWhenPositive: true },
-  'Warranty Expiring': { to: '/warranty?__warranty=30', warnWhenPositive: true },
-  'License Expiring': { to: '/licenses', warnWhenPositive: true },
+const metricMeta: Record<
+  string,
+  {
+    to?: string;
+    perm?: string;
+    warnWhenPositive?: boolean;
+    dangerWhenPositive?: boolean;
+    orgWide?: boolean;
+  }
+> = {
+  'Total Assets': { to: '/assets', perm: 'assets' },
+  'Active Assets': { to: '/assets?status=active', perm: 'assets' },
+  'Assigned Assets': { to: '/assets?status=assigned', perm: 'assets' },
+  'Under Maintenance': {
+    to: '/assets?status=under+maintenance',
+    perm: 'assets',
+    warnWhenPositive: true,
+  },
+  'Open Requests': {
+    to: '/maintenance/requests?__open=true',
+    perm: 'maintenance_requests',
+    warnWhenPositive: true,
+  },
+  'Open Work Orders': {
+    to: '/maintenance/work-orders?__open=true',
+    perm: 'work_orders',
+    warnWhenPositive: true,
+  },
+  'Overdue PM': {
+    to: '/maintenance/preventive?__overdue=true',
+    perm: 'pm_plans',
+    dangerWhenPositive: true,
+  },
+  'Low Stock': {
+    to: '/inventory/low-stock',
+    perm: 'spare_parts',
+    dangerWhenPositive: true,
+    orgWide: true,
+  },
+  'Warranty Expiring': {
+    to: '/warranty?__warranty=30',
+    perm: 'warranties',
+    warnWhenPositive: true,
+  },
+  'License Expiring': {
+    to: '/licenses?__expiring=30',
+    perm: 'software_licenses',
+    warnWhenPositive: true,
+    orgWide: true,
+  },
 };
 
 function metricIconFor(key: string) {
@@ -258,12 +297,35 @@ function buildSummaryFromRows(input: {
 
 export default function Dashboard() {
   const { grants } = useAuth();
-  const [selectedSiteId, setSelectedSiteId] = useState('');
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedSiteId = searchParams.get('site_id') ?? '';
+  const setSelectedSiteId = (nextId: string) => {
+    const next = new URLSearchParams(searchParams);
+    if (nextId) next.set('site_id', nextId);
+    else next.delete('site_id');
+    setSearchParams(next, { replace: true });
+  };
+  const [isNarrow, setIsNarrow] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 640 : false,
+  );
+  useEffect(() => {
+    const onResize = () => setIsNarrow(window.innerWidth < 640);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const sitesQuery = useQuery({
     queryKey: ['dashboard-sites'],
     staleTime: 300_000,
     queryFn: () => all('sites', { select: 'id,name', sort: 'name', ascending: true }).catch(() => [] as Row[]),
+  });
+
+  const categoriesQuery = useQuery({
+    queryKey: ['dashboard-categories'],
+    enabled: can(grants, 'assets', 'view'),
+    staleTime: 300_000,
+    queryFn: () => all('asset_categories', { select: 'id,name' }).catch(() => [] as Row[]),
   });
 
   const query = useQuery({
@@ -375,7 +437,7 @@ export default function Dashboard() {
             <Building2 size={15} className="muted" aria-hidden="true" />
             <select
               aria-label="กรองภาพรวมตามสาขา"
-              style={{ width: 195, marginTop: 0 }}
+              className="toolbar-select"
               value={selectedSiteId}
               onChange={(e) => setSelectedSiteId(e.target.value)}
             >
@@ -434,6 +496,7 @@ export default function Dashboard() {
         {selectedSiteId && data.totalPurchaseValue != null && data.totalPurchaseValue > 0 && (
           <span> · มูลค่าทุนทรัพย์สินสาขานี้ {money(data.totalPurchaseValue)}</span>
         )}
+        {query.isFetching && <span className="muted"> · กำลังอัปเดตข้อมูล…</span>}
       </div>
       {/* Tier 1: Primary Asset Overview (Architectural Neutral Cards + Proportion Bars) */}
       <div className="metrics metrics-hero">
@@ -460,6 +523,7 @@ export default function Dashboard() {
                   ? 'กำลังดำเนินการซ่อมบำรุง'
                   : 'ทุกเครื่องพร้อมใช้งานปกติ'
                 : pctOfTotal(value);
+          const canOpenCard = !meta?.perm || can(grants, meta.perm, 'view');
           return (
             <MetricCard
               key={label}
@@ -467,7 +531,7 @@ export default function Dashboard() {
               value={value}
               tone={tone}
               progress={progress}
-              to={assetLinkWithSite(meta?.to)}
+              to={canOpenCard ? assetLinkWithSite(meta?.to) : undefined}
               icon={metricIconFor(label)}
               hint={hint}
             />
@@ -486,12 +550,18 @@ export default function Dashboard() {
               : meta?.warnWhenPositive && value > 0
                 ? 'warn'
                 : 'ok';
-          return (
-            <Link key={label} to={meta?.to ?? '/dashboard'} className={'ops-cell ops-' + state}>
+          const canOpenCard = !meta?.perm || can(grants, meta.perm, 'view');
+          const cellBody = (
+            <>
               <div className="ops-cell-top">
                 <span className="ops-cell-label">
                   <i className={'metric-dot dot-' + state} aria-hidden="true" />
                   {t(label)}
+                  {selectedSiteId && meta?.orgWide && (
+                    <small className="muted" style={{ fontWeight: 400, marginLeft: 4 }}>
+                      (ทั้งองค์กร)
+                    </small>
+                  )}
                 </span>
                 <span className="ops-cell-icon" aria-hidden="true">
                   {metricIconFor(label)}
@@ -499,12 +569,23 @@ export default function Dashboard() {
               </div>
               <div className="ops-cell-bottom">
                 <strong>{value}</strong>
-                <span className="ops-cell-action">
-                  {value === 0 ? 'ปกติ' : 'ตรวจสอบ'}
-                  <ArrowRight size={13} className="m-arrow" />
-                </span>
+                {canOpenCard && (
+                  <span className="ops-cell-action">
+                    {value === 0 ? 'ปกติ' : 'ตรวจสอบ'}
+                    <ArrowRight size={13} className="m-arrow" />
+                  </span>
+                )}
               </div>
+            </>
+          );
+          return canOpenCard ? (
+            <Link key={label} to={meta?.to ?? '/dashboard'} className={'ops-cell ops-' + state}>
+              {cellBody}
             </Link>
+          ) : (
+            <div key={label} className={'ops-cell ops-' + state}>
+              {cellBody}
+            </div>
           );
         })}
       </section>
@@ -512,96 +593,134 @@ export default function Dashboard() {
         <section className="panel padded">
           <div className="section-heading">
             <h2>ภาพรวมทรัพย์สิน</h2>
-            <span className="muted">แยกตามหมวดหมู่</span>
+            <span className="muted">แยกตามหมวดหมู่{can(grants, 'assets', 'view') ? ' (คลิกแท่งเพื่อกรอง)' : ''}</span>
           </div>
-          <div className="chart">
-            <ResponsiveContainer
-              width="100%"
-              height={Math.max(195, data.category.length * 32 + 28)}
-            >
-              <BarChart data={data.category} layout="vertical" margin={{ left: 4, right: 20 }}>
-                <CartesianGrid strokeDasharray="3 3" horizontal={false} />
-                <XAxis type="number" allowDecimals={false} tick={{ fontSize: 11 }} />
-                <YAxis
-                  type="category"
-                  dataKey="name"
-                  width={168}
-                  tick={{ fontSize: 11.5 }}
-                  tickFormatter={(v: string) => (v.length > 26 ? v.slice(0, 25) + '…' : v)}
-                />
-                <Tooltip />
-                <Bar
-                  isAnimationActive={false}
-                  dataKey="value"
-                  name="จำนวน"
-                  fill="var(--chart-1)"
-                  radius={[0, 5, 5, 0]}
-                  barSize={17}
-                />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+          {data.category.length ? (
+            <div className="chart">
+              <ResponsiveContainer
+                width="100%"
+                height={Math.max(195, data.category.length * 32 + 28)}
+              >
+                <BarChart data={data.category} layout="vertical" margin={{ left: 4, right: 20 }}>
+                  <CartesianGrid strokeDasharray="3 3" horizontal={false} />
+                  <XAxis type="number" allowDecimals={false} tick={{ fontSize: 11 }} />
+                  <YAxis
+                    type="category"
+                    dataKey="name"
+                    width={isNarrow ? 105 : 168}
+                    tick={{ fontSize: 11.5 }}
+                    tickFormatter={(v: string) => {
+                      const lim = isNarrow ? 14 : 26;
+                      return v.length > lim ? v.slice(0, lim - 1) + '…' : v;
+                    }}
+                  />
+                  <Tooltip />
+                  <Bar
+                    isAnimationActive={false}
+                    dataKey="value"
+                    name="จำนวน"
+                    fill="var(--chart-1)"
+                    radius={[0, 5, 5, 0]}
+                    barSize={17}
+                    style={can(grants, 'assets', 'view') ? { cursor: 'pointer' } : undefined}
+                    onClick={(barData) => {
+                      if (!can(grants, 'assets', 'view')) return;
+                      const catName = String(barData?.name ?? '');
+                      const matched = categoriesQuery.data?.find(
+                        (c) => String(c.name ?? '') === catName,
+                      );
+                      if (matched) {
+                        navigate(
+                          assetLinkWithSite('/assets?category_id=' + encodeURIComponent(matched.id)) ??
+                            '/assets',
+                        );
+                      } else {
+                        navigate(assetLinkWithSite('/assets') ?? '/assets');
+                      }
+                    }}
+                  />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          ) : (
+            <p className="muted">ยังไม่มีทรัพย์สินในขอบเขตที่เลือก</p>
+          )}
         </section>
         <section className="panel padded">
           <div className="section-heading">
             <h2>สถานะทรัพย์สิน</h2>
-            <Link to={assetLinkWithSite('/assets') ?? '/assets'} aria-label="ดูรายการทรัพย์สินทั้งหมด">
-              <ArrowUpRight size={16} />
-            </Link>
+            {can(grants, 'assets', 'view') && (
+              <Link to={assetLinkWithSite('/assets') ?? '/assets'} aria-label="ดูรายการทรัพย์สินทั้งหมด">
+                <ArrowUpRight size={16} />
+              </Link>
+            )}
           </div>
-          <div className="donut-layout">
-            <div className="donut-chart-box">
-              <ResponsiveContainer width="100%" height={195}>
-                <PieChart>
-                  <Pie
-                    isAnimationActive={false}
-                    data={data.status.map((s) => ({ ...s, label: t(s.name) }))}
-                    dataKey="value"
-                    nameKey="label"
-                    innerRadius={50}
-                    outerRadius={74}
-                    paddingAngle={3}
-                    stroke="var(--surface)"
-                    strokeWidth={2}
-                  >
-                    {data.status.map((s, i) => (
-                      <Cell
-                        key={s.name}
-                        fill={statusColorMap[s.name] ?? fallbackColors[i % fallbackColors.length]}
+          {data.status.length ? (
+            <div className="donut-layout">
+              <div className="donut-chart-box">
+                <ResponsiveContainer width="100%" height={195}>
+                  <PieChart>
+                    <Pie
+                      isAnimationActive={false}
+                      data={data.status.map((s) => ({ ...s, label: t(s.name) }))}
+                      dataKey="value"
+                      nameKey="label"
+                      innerRadius={50}
+                      outerRadius={74}
+                      paddingAngle={3}
+                      stroke="var(--surface)"
+                      strokeWidth={2}
+                    >
+                      {data.status.map((s, i) => (
+                        <Cell
+                          key={s.name}
+                          fill={statusColorMap[s.name] ?? fallbackColors[i % fallbackColors.length]}
+                        />
+                      ))}
+                    </Pie>
+                    <Tooltip />
+                  </PieChart>
+                </ResponsiveContainer>
+                <div className="donut-center" aria-hidden="true">
+                  <strong>{totalAssets}</strong>
+                  <span>ทั้งหมด</span>
+                </div>
+              </div>
+              <div className="donut-legends">
+                {data.status.map((s, i) => {
+                  const share = totalAssets > 0 ? Math.round((s.value / totalAssets) * 100) : 0;
+                  const legendInner = (
+                    <>
+                      <i
+                        style={{
+                          background:
+                            statusColorMap[s.name] ?? fallbackColors[i % fallbackColors.length],
+                        }}
                       />
-                    ))}
-                  </Pie>
-                  <Tooltip />
-                </PieChart>
-              </ResponsiveContainer>
-              <div className="donut-center" aria-hidden="true">
-                <strong>{totalAssets}</strong>
-                <span>ทั้งหมด</span>
+                      <span>{t(s.name)}</span>
+                      <small className="legend-pct">{share}%</small>
+                      <b>{s.value}</b>
+                    </>
+                  );
+                  return can(grants, 'assets', 'view') ? (
+                    <Link
+                      className="legend legend-link"
+                      key={s.name}
+                      to={assetLinkWithSite('/assets?status=' + encodeURIComponent(s.name)) ?? '/assets'}
+                    >
+                      {legendInner}
+                    </Link>
+                  ) : (
+                    <div className="legend" key={s.name}>
+                      {legendInner}
+                    </div>
+                  );
+                })}
               </div>
             </div>
-            <div className="donut-legends">
-              {data.status.map((s, i) => {
-                const share = totalAssets > 0 ? Math.round((s.value / totalAssets) * 100) : 0;
-                return (
-                  <Link
-                    className="legend legend-link"
-                    key={s.name}
-                    to={assetLinkWithSite('/assets?status=' + encodeURIComponent(s.name)) ?? '/assets'}
-                  >
-                    <i
-                      style={{
-                        background:
-                          statusColorMap[s.name] ?? fallbackColors[i % fallbackColors.length],
-                      }}
-                    />
-                    <span>{t(s.name)}</span>
-                    <small className="legend-pct">{share}%</small>
-                    <b>{s.value}</b>
-                  </Link>
-                );
-              })}
-            </div>
-          </div>
+          ) : (
+            <p className="muted">ยังไม่มีข้อมูลสถานะทรัพย์สินในขอบเขตที่เลือก</p>
+          )}
         </section>
       </div>
       <div className="chart-grid">

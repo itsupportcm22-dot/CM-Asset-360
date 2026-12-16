@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { Check, Copy, Download, ExternalLink, Monitor, Pencil, X } from 'lucide-react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { Link, useLocation } from 'react-router-dom';
+import { Check, Copy, Download, ExternalLink, Monitor, Pencil, Wrench, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Module, Row } from '../types/domain';
 import { displayValue } from '../lib/locale';
@@ -17,6 +17,7 @@ export function QuickViewDrawer({
   canEdit,
   onClose,
   onEdit,
+  onQuickRepair,
 }: {
   module: Module;
   row: Row | null;
@@ -24,17 +25,62 @@ export function QuickViewDrawer({
   canEdit: boolean;
   onClose: () => void;
   onEdit?: (row: Row) => void;
+  onQuickRepair?: (row: Row) => void;
 }) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const fullLabels = useLabels(module, row ? [row] : [], false);
+  const drawerRef = useRef<HTMLElement>(null);
+  const titleId = useId();
+  const location = useLocation();
+  const returnTo = location.pathname + location.search;
 
   useEffect(() => {
     if (!row) return;
+    const prevFocus = document.activeElement as HTMLElement | null;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const el = drawerRef.current;
+    if (el) {
+      const first = el.querySelector<HTMLElement>('button:not([disabled]), a[href]');
+      (first ?? el).focus({ preventScroll: true });
+    }
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+        return;
+      }
+      if (event.key === 'Tab' && drawerRef.current) {
+        const nodes = Array.from(
+          drawerRef.current.querySelectorAll<HTMLElement>(
+            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (!nodes.length) return;
+        const first = nodes[0];
+        const last = nodes[nodes.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (event.shiftKey) {
+          if (!active || active === first || !drawerRef.current.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !drawerRef.current.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
     };
     document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.body.style.overflow = prevOverflow;
+      if (prevFocus && typeof prevFocus.focus === 'function' && document.contains(prevFocus)) {
+        prevFocus.focus({ preventScroll: true });
+      }
+    };
   }, [row, onClose]);
 
   useEffect(() => {
@@ -73,14 +119,21 @@ export function QuickViewDrawer({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <aside className="quick-drawer panel" aria-label="ดูข้อมูลด่วน">
+      <aside
+        ref={drawerRef}
+        className="quick-drawer panel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+      >
         <header className="drawer-head">
           <div className="drawer-head-main">
             <span className="eyebrow">
               {module.title}
               {row.code ? ` · ${String(row.code)}` : ''}
             </span>
-            <h2>{title}</h2>
+            <h2 id={titleId}>{title}</h2>
             <div className="drawer-badges">
               {row.status !== undefined && row.status !== null && row.status !== '' && (
                 <StatusBadge value={row.status} />
@@ -110,7 +163,7 @@ export function QuickViewDrawer({
                 <button
                   type="button"
                   className={'copy-chip' + (copiedKey === 'ip' ? ' copied' : '')}
-                  onClick={() => void copyQuick('ip', ip, 'IP Address')}
+                  onClick={() => void copyQuick('ip', ip, 'ที่อยู่ IP')}
                 >
                   IP: {ip}
                   {copiedKey === 'ip' ? <Check size={12} /> : <Copy size={12} />}
@@ -120,7 +173,7 @@ export function QuickViewDrawer({
                 <button
                   type="button"
                   className={'copy-chip' + (copiedKey === 'sn' ? ' copied' : '')}
-                  onClick={() => void copyQuick('sn', serial, 'Serial Number')}
+                  onClick={() => void copyQuick('sn', serial, 'หมายเลขเครื่อง')}
                 >
                   S/N: {serial}
                   {copiedKey === 'sn' ? <Check size={12} /> : <Copy size={12} />}
@@ -130,7 +183,7 @@ export function QuickViewDrawer({
                 <button
                   type="button"
                   className={'copy-chip' + (copiedKey === 'host' ? ' copied' : '')}
-                  onClick={() => void copyQuick('host', hostname, 'Hostname')}
+                  onClick={() => void copyQuick('host', hostname, 'ชื่อเครื่อง')}
                 >
                   {hostname}
                   {copiedKey === 'host' ? <Check size={12} /> : <Copy size={12} />}
@@ -180,6 +233,18 @@ export function QuickViewDrawer({
         </div>
 
         <footer className="drawer-foot">
+          {module.key === 'assets' && onQuickRepair && row.status !== 'disposed' && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onQuickRepair(row);
+              }}
+            >
+              <Wrench size={14} />
+              แจ้งซ่อมด่วน
+            </button>
+          )}
           {canEdit && onEdit && (
             <button
               type="button"
@@ -192,7 +257,12 @@ export function QuickViewDrawer({
               แก้ไขรายการ
             </button>
           )}
-          <Link className="button primary" to={module.path + '/' + row.id} onClick={onClose}>
+          <Link
+            className="button primary"
+            to={module.path + '/' + row.id}
+            state={{ returnTo }}
+            onClick={onClose}
+          >
             เปิดหน้าเต็ม
             <ExternalLink size={14} />
           </Link>

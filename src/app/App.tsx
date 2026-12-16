@@ -1,5 +1,5 @@
 import { lazy, Suspense } from 'react';
-import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from './auth';
 import Layout from './Layout';
 import { modules, byKey } from '../lib/modules';
@@ -7,6 +7,7 @@ import { LoadingSkeleton } from '../components/ui';
 
 const Warranty = lazy(() => import('../pages/Warranty'));
 const Depreciation = lazy(() => import('../pages/Depreciation'));
+const Settings = lazy(() => import('../pages/Settings'));
 const LocalData = lazy(() => import('../pages/LocalData'));
 const History = lazy(() => import('../pages/History'));
 const Login = lazy(() => import('../pages/Login'));
@@ -32,6 +33,24 @@ function Protected() {
     return <Navigate to="/login" replace state={from && from !== '/' ? { from } : undefined} />;
   }
   return <Layout />;
+}
+
+function NotFoundPage() {
+  const navigate = useNavigate();
+  return (
+    <div className="panel padded empty">
+      <h1>ไม่พบหน้าที่ต้องการ</h1>
+      <p className="muted">ลิงก์อาจไม่ถูกต้องหรือถูกย้ายไปแล้ว</p>
+      <div className="actions" style={{ justifyContent: 'center' }}>
+        <button type="button" onClick={() => navigate(-1)}>
+          ย้อนกลับ
+        </button>
+        <Link className="button primary" to="/dashboard">
+          กลับไปแดชบอร์ด
+        </Link>
+      </div>
+    </div>
+  );
 }
 
 export default function App() {
@@ -65,6 +84,8 @@ export default function App() {
                     <Warranty />
                   ) : m.key === 'depreciation_records' ? (
                     <Depreciation />
+                  ) : m.key === 'system_settings' ? (
+                    <Settings />
                   ) : (
                     <Records key={m.key} module={m} />
                   )
@@ -85,7 +106,20 @@ export default function App() {
             element={
               <Records
                 key="it-assets"
-                module={{ ...byKey.assets, title: 'ทรัพย์สินไอที' }}
+                viewKey="it-assets"
+                module={{
+                  ...byKey.assets,
+                  title: 'ทรัพย์สินไอที',
+                  columns: [
+                    'code',
+                    'name',
+                    'it_type',
+                    'ip_address',
+                    'hostname',
+                    'status',
+                    'department_id',
+                  ],
+                }}
                 fixedFilters={{ __it: 'true' }}
               />
             }
@@ -95,6 +129,7 @@ export default function App() {
             element={
               <Records
                 key="low-stock"
+                viewKey="low-stock"
                 module={{ ...byKey.spare_parts, title: 'สต็อกต่ำ' }}
                 fixedFilters={{ __low_stock: 'true' }}
               />
@@ -109,18 +144,7 @@ export default function App() {
           <Route path="/notifications" element={<Notifications />} />
           <Route path="/admin/master-data" element={<MasterData />} />
           <Route path="/local-data" element={<LocalData />} />
-          <Route
-            path="*"
-            element={
-              <div className="panel padded empty">
-                <h1>ไม่พบหน้าที่ต้องการ</h1>
-                <p className="muted">ลิงก์อาจไม่ถูกต้องหรือถูกย้ายไปแล้ว</p>
-                <Link className="button primary" to="/dashboard">
-                  กลับไปแดชบอร์ด
-                </Link>
-              </div>
-            }
-          />
+          <Route path="*" element={<NotFoundPage />} />
         </Route>
       </Routes>
   );

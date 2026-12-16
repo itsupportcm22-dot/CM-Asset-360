@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { keepPreviousData, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Plus,
   Download,
   Upload,
-  Search,
   ArrowUp,
   ArrowDown,
   ArrowUpDown,
@@ -19,7 +18,7 @@ import {
   KeyRound,
   Ban,
   CheckCircle2,
-  Database,
+  MoreHorizontal,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -27,6 +26,7 @@ import type { Module, Row, Value } from '../types/domain';
 import { list, save, saveLocalUser, remove, removeMany, all, audit, localToday, getMany } from '../services/data';
 import { invalidateModule } from '../services/query-cache';
 import { masterKeys } from '../lib/modules';
+import { breadcrumbsForModule } from '../lib/navigation';
 import { can, friendlyError } from '../lib/permissions';
 import { useAuth } from '../app/auth';
 import {
@@ -37,12 +37,13 @@ import {
   LoadingSkeleton,
   ConfirmDialog,
   Modal,
+  SearchInput,
 } from '../components/ui';
 import { RecordForm } from '../components/RecordForm';
 import { QuickViewDrawer } from '../components/QuickViewDrawer';
+import { QuickRepairModal } from '../components/QuickRepairModal';
 import { CreateUserModal, ResetPasswordModal } from '../components/AdminUserModals';
 import { fetchUsersAuthStatus, setUserBanned } from '../services/admin-users';
-import { exportFullDatabaseSnapshot } from '../services/backup';
 import { PrintListModal } from '../components/PrintDocuments';
 import { BulkEditAssetsModal } from '../components/BulkEditAssetsModal';
 import { depreciation, sla } from '../lib/validation';
@@ -157,19 +158,24 @@ const emptyFilters: Record<string, string> = {};
 
 export default function Records({
   module,
+  viewKey,
   initialNew = false,
   fixedFilters = emptyFilters,
   embedded = false,
 }: {
   module: Module;
+  viewKey?: string;
   initialNew?: boolean;
   fixedFilters?: Record<string, string>;
   embedded?: boolean;
 }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const { grants, user: currentUser } = useAuth();
   const qc = useQueryClient();
+  const colStorageKey = viewKey ?? module.key;
+  const currentReturnTo = location.pathname + location.search;
 
   const parseFiltersFromParams = (params: URLSearchParams) => {
     const next: Record<string, string> = { ...fixedFilters };
@@ -209,7 +215,7 @@ export default function Records({
   );
   const [columns, setColumns] = useState<string[]>(() =>
     loadSavedColumns(
-      module.key,
+      colStorageKey,
       module.columns,
       module.fields.map((f) => f.key),
     ),
@@ -217,6 +223,8 @@ export default function Records({
   const [showColumns, setShowColumns] = useState(false);
   const [editing, setEditing] = useState<Row | undefined>();
   const [previewRow, setPreviewRow] = useState<Row | null>(null);
+  const [quickRepairAsset, setQuickRepairAsset] = useState<Row | null>(null);
+  const [userMenuRowId, setUserMenuRowId] = useState<string | null>(null);
   const [open, setOpen] = useState(() => initialNew && canCreate);
   const lastWrittenParamsRef = useRef<string | null>(null);
   const [pending, setPending] = useState<{
@@ -229,9 +237,24 @@ export default function Records({
   const [pageJump, setPageJump] = useState('');
   const tableScrollRef = useRef<HTMLDivElement>(null);
   const [exporting, setExporting] = useState(false);
-  const [backingUp, setBackingUp] = useState(false);
   const [printOpen, setPrintOpen] = useState(false);
   const [bulkEditOpen, setBulkEditOpen] = useState(false);
+
+  useEffect(() => {
+    if (!userMenuRowId) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement)?.closest?.('.user-row-menu')) setUserMenuRowId(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setUserMenuRowId(null);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [userMenuRowId]);
   const [selectedRoles, setSelectedRoles] = useState<string[]>([]);
   const [roleEditing, setRoleEditing] = useState<Row | null>(null);
   const [createUserOpen, setCreateUserOpen] = useState(() => initialNew && canCreateLiveUser);
@@ -307,14 +330,14 @@ export default function Records({
     if (tableScrollRef.current) tableScrollRef.current.scrollTop = 0;
   }, [page, pageSize]);
 
-  // Persist user's column customization per module.
+  // Persist user's column customization per module / view.
   useEffect(() => {
     try {
-      localStorage.setItem('cm-asset-360-cols-v2:' + module.key, JSON.stringify(columns));
+      localStorage.setItem('cm-asset-360-cols-v2:' + colStorageKey, JSON.stringify(columns));
     } catch {
       // Ignore storage quota errors.
     }
-  }, [module.key, columns]);
+  }, [colStorageKey, columns]);
 
   const isUsers = module.key === 'profiles';
   const manageRoles = can(grants, 'roles', 'manage');
@@ -463,10 +486,24 @@ export default function Records({
     expired: 'หมดอายุแล้ว',
   };
   const activeFilterChips = Object.entries(filters)
-    .filter(([k, v]) => v && fixedFilters[k] !== v && (!k.startsWith('__') || k === '__warranty'))
+    .filter(
+      ([k, v]) =>
+        v &&
+        fixedFilters[k] !== v &&
+        (!k.startsWith('__') || ['__warranty', '__open', '__overdue', '__expiring'].includes(k)),
+    )
     .map(([k, v]) => {
       if (k === '__warranty') {
         return { key: k, label: `การรับประกัน: ${warrantyLabels[v] ?? v}` };
+      }
+      if (k === '__open') {
+        return { key: k, label: 'สถานะ: เฉพาะรายการค้างอยู่' };
+      }
+      if (k === '__overdue') {
+        return { key: k, label: 'แผนบำรุงรักษา: เกินกำหนด' };
+      }
+      if (k === '__expiring') {
+        return { key: k, label: `สิทธิ์ใช้งาน: หมดอายุใน ${v} วัน` };
       }
       const field = module.fields.find((f) => f.key === k);
       const valLabel = field?.ref ? (labels[k]?.[v] ?? v) : t(v);
@@ -475,28 +512,6 @@ export default function Records({
 
   const headerActions = (
     <>
-      {!embedded && module.key === 'system_settings' && manageRoles && (
-        <button
-          type="button"
-          disabled={backingUp}
-          onClick={async () => {
-            setBackingUp(true);
-            try {
-              const res = await exportFullDatabaseSnapshot();
-              toast.success(
-                `สำรองข้อมูลแล้ว ${res.totalRows.toLocaleString('th-TH')} รายการ (${res.tableCount} ตาราง) → ${res.filename}`,
-              );
-            } catch (e) {
-              toast.error(friendlyError(e));
-            } finally {
-              setBackingUp(false);
-            }
-          }}
-        >
-          <Database size={16} />
-          {backingUp ? 'กำลังสำรองข้อมูล…' : 'สำรองฐานข้อมูล (JSON)'}
-        </button>
-      )}
       {!embedded && isImportableModule(module.key) && can(grants, module.key, 'create') && (
         <Link className="button" to={`/asset-import?module=${module.key}`}>
           <Upload size={16} />
@@ -509,24 +524,26 @@ export default function Records({
           พิมพ์
         </button>
       )}
-      <button
-        type="button"
-        disabled={exporting || !can(grants, module.key, 'export')}
-        onClick={async () => {
-          setExporting(true);
-          try {
-            await exportRows(module, { ...options, search });
-            toast.success('ดาวน์โหลดไฟล์ส่งออกแล้ว');
-          } catch (e) {
-            toast.error(friendlyError(e));
-          } finally {
-            setExporting(false);
-          }
-        }}
-      >
-        <Download size={16} />
-        {exporting ? 'กำลังส่งออก…' : 'ส่งออก'}
-      </button>
+      {can(grants, module.key, 'export') && (
+        <button
+          type="button"
+          disabled={exporting}
+          onClick={async () => {
+            setExporting(true);
+            try {
+              await exportRows(module, { ...options, search });
+              toast.success('ดาวน์โหลดไฟล์ส่งออกแล้ว');
+            } catch (e) {
+              toast.error(friendlyError(e));
+            } finally {
+              setExporting(false);
+            }
+          }}
+        >
+          <Download size={16} />
+          {exporting ? 'กำลังส่งออก…' : 'ส่งออก'}
+        </button>
+      )}
       {canCreateLiveUser && (
         <button type="button" className="primary" onClick={() => setCreateUserOpen(true)}>
           <Plus size={17} />
@@ -564,10 +581,7 @@ export default function Records({
           description={
             moduleDescriptions[module.key] ?? 'จัดการข้อมูลการปฏิบัติงานให้ถูกต้องและเชื่อมโยงกัน'
           }
-          breadcrumbs={[
-            { label: module.group === 'Commercial' ? 'จัดซื้อและสัญญา' : t(module.group) },
-            { label: module.title },
-          ]}
+          breadcrumbs={breadcrumbsForModule(module.key, module.title, location.pathname)}
         >
           {headerActions}
         </PageHeader>
@@ -583,20 +597,21 @@ export default function Records({
       )}
       <section className="panel">
         <div className="table-toolbar">
-          <div className="search-input">
-            <Search size={17} />
-            <input
-              aria-label="ค้นหารายการ"
-              placeholder={'ค้นหา' + module.title.toLowerCase() + '…'}
-              value={search}
-              onChange={(e) => {
-                setSearch(e.target.value);
-                setPage(0);
-              }}
-            />
-          </div>
-          <span className="muted">{query.data?.count ?? 0} รายการ</span>
-          <button type="button" onClick={() => setShowColumns(!showColumns)}>
+          <SearchInput
+            ariaLabel="ค้นหารายการ"
+            placeholder={'ค้นหา' + module.title.toLowerCase() + '…'}
+            value={search}
+            onChange={(val) => {
+              setSearch(val);
+              setPage(0);
+            }}
+          />
+          <span className="muted">{(query.data?.count ?? 0).toLocaleString('th-TH')} รายการ</span>
+          <button
+            type="button"
+            aria-expanded={showColumns}
+            onClick={() => setShowColumns(!showColumns)}
+          >
             <SlidersHorizontal size={16} />
             คอลัมน์
           </button>
@@ -627,7 +642,7 @@ export default function Records({
               {allowBulkDelete && (
                 <button
                   type="button"
-                  className="primary"
+                  className="danger"
                   disabled={bulkDeleting}
                   onClick={() => setBulkDeleteOpen(true)}
                 >
@@ -719,11 +734,13 @@ export default function Records({
                 </select>
               </label>
             )}
-            {activeFilterChips.length > 0 && (
+            {(activeFilterChips.length > 0 || debouncedSearch) && (
               <button
                 type="button"
                 onClick={() => {
                   setFilters(fixedFilters);
+                  setSearch('');
+                  setDebouncedSearch('');
                   setPage(0);
                 }}
               >
@@ -910,19 +927,43 @@ export default function Records({
                         />
                       </td>
                     )}
-                    {columns.map((c, i) => (
-                      <td key={c}>
-                        {['status', 'priority'].includes(c) ? (
-                          <StatusBadge value={row[c]} />
-                        ) : i === 0 ? (
-                          <Link className="record-link" to={module.path + '/' + row.id}>
-                            {labels[c]?.[String(row[c])] ?? displayValue(c, row[c], module.key)}
-                          </Link>
-                        ) : (
-                          (labels[c]?.[String(row[c])] ?? displayValue(c, row[c], module.key))
-                        )}
-                      </td>
-                    ))}
+                    {columns.map((c, i) => {
+                      const isBadgeCol = ['status', 'priority'].includes(c);
+                      const cellText =
+                        labels[c]?.[String(row[c])] ?? displayValue(c, row[c], module.key);
+                      const firstNonBadgeIdx = columns.findIndex(
+                        (col) => !['status', 'priority'].includes(col),
+                      );
+                      const isLinkCol =
+                        firstNonBadgeIdx === -1 ? i === 0 : i === firstNonBadgeIdx;
+                      return (
+                        <td key={c} title={isBadgeCol ? undefined : cellText}>
+                          {isBadgeCol ? (
+                            isLinkCol ? (
+                              <Link
+                                className="record-link"
+                                to={module.path + '/' + row.id}
+                                state={embedded ? undefined : { returnTo: currentReturnTo }}
+                              >
+                                <StatusBadge value={row[c]} />
+                              </Link>
+                            ) : (
+                              <StatusBadge value={row[c]} />
+                            )
+                          ) : isLinkCol ? (
+                            <Link
+                              className="record-link"
+                              to={module.path + '/' + row.id}
+                              state={embedded ? undefined : { returnTo: currentReturnTo }}
+                            >
+                              {cellText}
+                            </Link>
+                          ) : (
+                            cellText
+                          )}
+                        </td>
+                      );
+                    })}
                     {module.key === 'work_orders' && (
                       <td>
                         <StatusBadge value={sla(row)} />
@@ -1037,38 +1078,74 @@ export default function Records({
                               </button>
                             )}
                           {isUsers && manageRoles && (
-                            <button type="button" onClick={() => setRoleEditing(row)}>
-                              แก้ไขบทบาท
-                            </button>
-                          )}
-                          {isUsers && !isDemo && manageRoles && can(grants, 'profiles', 'update') && (
-                            <>
+                            <div className="action-menu-wrap user-row-menu">
                               <button
                                 type="button"
-                                aria-label="ตั้งรหัสผ่านใหม่"
-                                title="ตั้งรหัสผ่านใหม่"
-                                onClick={() => setPasswordEditing(row)}
+                                className="icon-button"
+                                aria-label="จัดการบัญชีผู้ใช้"
+                                aria-expanded={userMenuRowId === row.id}
+                                title="จัดการบทบาท / รหัสผ่าน / สถานะบัญชี"
+                                onClick={() =>
+                                  setUserMenuRowId((cur) => (cur === row.id ? null : row.id))
+                                }
                               >
-                                <KeyRound size={14} />
-                                รหัสผ่าน
+                                <MoreHorizontal size={15} />
                               </button>
-                              {row.id !== currentUser?.id &&
-                                (() => {
-                                  const banned = Boolean(authStatusQuery.data?.[row.id]?.banned);
-                                  return (
-                                    <button
-                                      type="button"
-                                      aria-label={banned ? 'เปิดใช้งานบัญชี' : 'ระงับบัญชี'}
-                                      title={banned ? 'เปิดใช้งานบัญชีอีกครั้ง' : 'ระงับการเข้าสู่ระบบของบัญชีนี้'}
-                                      disabled={authStatusQuery.isPending}
-                                      onClick={() => setBanTarget({ row, nextBanned: !banned })}
-                                    >
-                                      {banned ? <CheckCircle2 size={14} /> : <Ban size={14} />}
-                                      {banned ? 'ปลดระงับ' : 'ระงับบัญชี'}
-                                    </button>
-                                  );
-                                })()}
-                            </>
+                              {userMenuRowId === row.id && (
+                                <div className="action-menu panel" role="menu">
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => {
+                                      setUserMenuRowId(null);
+                                      setRoleEditing(row);
+                                    }}
+                                  >
+                                    แก้ไขบทบาท
+                                  </button>
+                                  {!isDemo && can(grants, 'profiles', 'update') && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        onClick={() => {
+                                          setUserMenuRowId(null);
+                                          setPasswordEditing(row);
+                                        }}
+                                      >
+                                        <KeyRound size={14} />
+                                        ตั้งรหัสผ่านใหม่
+                                      </button>
+                                      {row.id !== currentUser?.id &&
+                                        (() => {
+                                          const banned = Boolean(
+                                            authStatusQuery.data?.[row.id]?.banned,
+                                          );
+                                          return (
+                                            <button
+                                              type="button"
+                                              role="menuitem"
+                                              className={banned ? undefined : 'danger-item'}
+                                              disabled={authStatusQuery.isPending}
+                                              onClick={() => {
+                                                setUserMenuRowId(null);
+                                                setBanTarget({ row, nextBanned: !banned });
+                                              }}
+                                            >
+                                              {banned ? (
+                                                <CheckCircle2 size={14} />
+                                              ) : (
+                                                <Ban size={14} />
+                                              )}
+                                              {banned ? 'ปลดระงับบัญชี' : 'ระงับบัญชี'}
+                                            </button>
+                                          );
+                                        })()}
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </div>
                           )}
                           {!module.noDelete &&
                             !module.immutable &&
@@ -1245,6 +1322,8 @@ export default function Records({
               ? 'ผู้ใช้นี้จะไม่สามารถเข้าสู่ระบบได้จนกว่าผู้ดูแลระบบจะปลดระงับ แต่ประวัติการทำงานและข้อมูลเดิมทั้งหมดจะยังถูกเก็บไว้ครบถ้วน'
               : 'ผู้ใช้นี้จะสามารถกลับมาเข้าสู่ระบบด้วยบัญชีเดิมและสิทธิ์บทบาทเดิมได้ทันที'
           }
+          tone={banTarget.nextBanned ? 'danger' : 'primary'}
+          confirmLabel={banTarget.nextBanned ? 'ระงับบัญชี' : 'เปิดใช้งานบัญชี'}
           busy={banMutation.isPending}
           onClose={() => setBanTarget(null)}
           onConfirm={() =>
@@ -1311,6 +1390,12 @@ export default function Records({
         <ConfirmDialog
           title="ยืนยันการเปลี่ยนแปลง"
           message="การดำเนินการนี้จะปรับปรุงข้อมูลที่เกี่ยวข้องและบันทึกประวัติ กรุณาตรวจสอบรายละเอียดก่อนยืนยัน"
+          tone={
+            ['Closed', 'Cancelled'].includes(String(pending.values.status)) ||
+            module.key === 'asset_disposals'
+              ? 'danger'
+              : 'primary'
+          }
           onClose={() => setPending(null)}
           busy={mutation.isPending}
           onConfirm={() => mutation.mutate(pending)}
@@ -1340,7 +1425,26 @@ export default function Records({
           setSelectedRoles(roleIdsFor(r.id));
           setOpen(true);
         }}
+        onQuickRepair={
+          module.key === 'assets' && can(grants, 'maintenance_requests', 'create')
+            ? (r) => setQuickRepairAsset(r)
+            : undefined
+        }
       />
+      {quickRepairAsset && (
+        <QuickRepairModal
+          asset={quickRepairAsset}
+          locationText={
+            [
+              labels.site_id?.[String(quickRepairAsset.site_id)],
+              labels.department_id?.[String(quickRepairAsset.department_id)],
+            ]
+              .filter(Boolean)
+              .join(' · ') || undefined
+          }
+          onClose={() => setQuickRepairAsset(null)}
+        />
+      )}
       {deleting && (
         <ConfirmDialog
           title={

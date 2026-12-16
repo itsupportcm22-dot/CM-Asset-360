@@ -50,4 +50,12 @@ describe('Thai interface and import compatibility', () => {
     if (!parsed.success)
       expect(parsed.error.issues[0].message).toBe('กรุณาเลือกสถานะจากตัวเลือกที่กำหนด');
   });
+  it('formats context-aware stocktake statuses, audit modules, and JSON objects cleanly', () => {
+    expect(displayValue('status', 'Completed', 'stocktake_sessions')).toBe('ปิดรอบแล้ว');
+    expect(displayValue('status', 'Open', 'stocktake_sessions')).toBe('กำลังตรวจนับ');
+    expect(displayValue('status', 'Completed', 'work_orders')).toBe('ซ่อมเสร็จ');
+    expect(displayValue('module', 'work_orders', 'audit_logs')).toBe('ใบงานซ่อม');
+    expect(displayValue('new_value', { status: 'active' }, 'audit_logs')).toContain('"active"');
+    expect(displayValue('new_value', { status: 'active' }, 'audit_logs')).not.toBe('[object Object]');
+  });
 });

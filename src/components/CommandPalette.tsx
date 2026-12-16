@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -55,10 +55,15 @@ export function CommandPalette({
   const [debounced, setDebounced] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const listboxId = useId();
 
   useEffect(() => {
     if (!open) return;
+    const prevFocus = document.activeElement as HTMLElement | null;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     setQuery('');
     setDebounced('');
     setActiveIdx(0);
@@ -67,12 +72,37 @@ export function CommandPalette({
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
+        return;
+      }
+      if (e.key === 'Tab' && panelRef.current) {
+        const focusables = Array.from(
+          panelRef.current.querySelectorAll<HTMLElement>(
+            'input:not([disabled]), button:not([disabled])',
+          ),
+        );
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || active === first || !panelRef.current.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !panelRef.current.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     document.addEventListener('keydown', onGlobalKey);
     return () => {
       cancelAnimationFrame(frame);
       document.removeEventListener('keydown', onGlobalKey);
+      document.body.style.overflow = prevOverflow;
+      if (prevFocus && typeof prevFocus.focus === 'function' && document.contains(prevFocus)) {
+        prevFocus.focus({ preventScroll: true });
+      }
     };
   }, [open, onClose]);
 
@@ -272,20 +302,20 @@ export function CommandPalette({
   ]);
 
   const flatItems = useMemo<CommandItem[]>(() => {
-    const q = debounced.toLowerCase();
-    if (q.length < 2) {
+    const q = query.trim().toLowerCase();
+    if (!q) {
       return commandActions;
     }
     const items: CommandItem[] = [];
 
-    // 1. Matching quick/theme commands
+    // 1. Matching quick/theme commands (instant at 1+ chars)
     for (const cmd of commandActions) {
       const hay = `${cmd.label} ${cmd.sublabel ?? ''} ${cmd.keywords ?? ''}`.toLowerCase();
       if (hay.includes(q)) items.push(cmd);
     }
 
-    // 2. Matching navigation destinations
-    for (const nav of searchNavDestinations(debounced, grants, isDemo).slice(0, 6)) {
+    // 2. Matching navigation destinations (instant at 1+ chars)
+    for (const nav of searchNavDestinations(query.trim(), grants, isDemo).slice(0, 6)) {
       items.push({
         id: 'nav-' + nav.path,
         section: 'เมนูนำทาง',
@@ -299,33 +329,35 @@ export function CommandPalette({
       });
     }
 
-    // 3. Matching live database records
-    for (const group of recordsQuery.data ?? []) {
-      const mod = modules.find((m) => m.key === group.key);
-      if (!mod || !group.rows.length) continue;
-      for (const row of group.rows) {
-        const title =
-          [row.code, row.name ?? row.description].filter(Boolean).join(' · ') || row.id;
-        const extra = [row.ip_address, row.serial_number, row.hostname]
-          .filter(Boolean)
-          .join(' · ');
-        items.push({
-          id: `rec-${group.key}-${row.id}`,
-          section: 'ข้อมูลในระบบ',
-          label: title,
-          sublabel: extra || undefined,
-          meta: mod.title,
-          kind: 'record',
-          run: () => {
-            onClose();
-            navigate(mod.path + '/' + row.id);
-          },
-        });
+    // 3. Matching live database records (at 2+ chars)
+    if (debounced.length >= 2) {
+      for (const group of recordsQuery.data ?? []) {
+        const mod = modules.find((m) => m.key === group.key);
+        if (!mod || !group.rows.length) continue;
+        for (const row of group.rows) {
+          const title =
+            [row.code, row.name ?? row.description].filter(Boolean).join(' · ') || row.id;
+          const extra = [row.ip_address, row.serial_number, row.hostname]
+            .filter(Boolean)
+            .join(' · ');
+          items.push({
+            id: `rec-${group.key}-${row.id}`,
+            section: 'ข้อมูลในระบบ',
+            label: title,
+            sublabel: extra || undefined,
+            meta: mod.title,
+            kind: 'record',
+            run: () => {
+              onClose();
+              navigate(mod.path + '/' + row.id);
+            },
+          });
+        }
       }
     }
 
     return items;
-  }, [commandActions, debounced, grants, navigate, onClose, recordsQuery.data]);
+  }, [commandActions, debounced, grants, navigate, onClose, query, recordsQuery.data]);
 
   useEffect(() => {
     setActiveIdx(0);
@@ -371,16 +403,24 @@ export function CommandPalette({
       }}
     >
       <div
+        ref={panelRef}
         className="cmdk-panel panel"
         role="dialog"
         aria-modal="true"
         aria-label="ค้นหาทั้งระบบและคำสั่งด่วน"
       >
         <div className="cmdk-input-bar">
-          <Search size={16} className="cmdk-search-icon" />
+          <Search size={16} className="cmdk-search-icon" aria-hidden="true" />
           <input
             ref={inputRef}
+            role="combobox"
             aria-label="ค้นหาทั้งระบบ"
+            aria-expanded="true"
+            aria-controls={listboxId}
+            aria-autocomplete="list"
+            aria-activedescendant={
+              flatItems[activeIdx] ? `${listboxId}-opt-${activeIdx}` : undefined
+            }
             placeholder="ค้นหาทรัพย์สิน, พนักงาน, ใบงาน, IP, เมนู หรือพิมพ์คำสั่ง (เช่น ธีม, สแกน)…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -415,22 +455,43 @@ export function CommandPalette({
             </button>
           )}
           <kbd className="search-kbd">Esc</kbd>
+          <button
+            type="button"
+            className="cmdk-close-btn"
+            aria-label="ปิดหน้าต่างค้นหา"
+            onClick={onClose}
+          >
+            <X size={16} />
+          </button>
         </div>
 
-        <div className="cmdk-body" ref={listRef} role="listbox" aria-label="ผลลัพธ์คำสั่งและข้อมูล">
+        <div
+          id={listboxId}
+          className="cmdk-body"
+          ref={listRef}
+          role="listbox"
+          aria-label="ผลลัพธ์คำสั่งและข้อมูล"
+        >
           {debounced.length >= 2 && recordsQuery.isLoading && !flatItems.length ? (
             <p className="search-state">กำลังค้นหาข้อมูลในระบบ…</p>
           ) : flatItems.length === 0 ? (
-            <p className="search-state">ไม่พบข้อมูล เมนู หรือคำสั่งที่ตรงกับ “{debounced}”</p>
+            <p className="search-state">
+              {query.trim().length === 1
+                ? 'พิมพ์อย่างน้อย 2 ตัวอักษรเพื่อค้นหาข้อมูลในฐานข้อมูล'
+                : `ไม่พบข้อมูล เมนู หรือคำสั่งที่ตรงกับ “${query.trim()}”`}
+            </p>
           ) : (
             grouped.map((group) => (
-              <section key={group.section} className="cmdk-group">
-                <div className="cmdk-group-title">{group.section}</div>
+              <div key={group.section} className="cmdk-group" role="group" aria-label={group.section}>
+                <div className="cmdk-group-title" aria-hidden="true">
+                  {group.section}
+                </div>
                 {group.entries.map(({ item, index }) => {
                   const isActive = index === activeIdx;
                   return (
                     <button
                       key={item.id}
+                      id={`${listboxId}-opt-${index}`}
                       type="button"
                       role="option"
                       aria-selected={isActive}
@@ -451,8 +512,11 @@ export function CommandPalette({
                     </button>
                   );
                 })}
-              </section>
+              </div>
             ))
+          )}
+          {query.trim().length === 1 && flatItems.length > 0 && (
+            <div className="cmdk-fetching">พิมพ์เพิ่มอีก 1 ตัวอักษรเพื่อค้นหารายการในฐานข้อมูล…</div>
           )}
           {debounced.length >= 2 && recordsQuery.isFetching && flatItems.length > 0 && (
             <div className="cmdk-fetching">กำลังค้นหารายการในฐานข้อมูลเพิ่มเติม…</div>

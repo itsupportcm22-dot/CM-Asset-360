@@ -64,6 +64,67 @@ export type SectionTabGroupDef = {
   tabs: NavSubRoute[];
 };
 
+export const masterDataSections: {
+  id: string;
+  title: string;
+  description: string;
+  keys: string[];
+}[] = [
+  {
+    id: 'org',
+    title: 'โครงสร้างองค์กรและสถานที่',
+    description: 'บริษัท สาขา อาคาร สถานที่ตั้ง แผนก และรายชื่อพนักงาน',
+    keys: ['companies', 'sites', 'buildings', 'locations', 'departments', 'employees'],
+  },
+  {
+    id: 'catalog',
+    title: 'หมวดหมู่และข้อมูลทรัพย์สิน',
+    description: 'หมวดหมู่ ยี่ห้อ รุ่น ผู้ผลิต และหน่วยนับสำหรับทะเบียนและคลังอะไหล่',
+    keys: [
+      'asset_categories',
+      'asset_subcategories',
+      'brands',
+      'asset_models',
+      'manufacturers',
+      'units',
+    ],
+  },
+  {
+    id: 'operations',
+    title: 'การตั้งค่างานซ่อมและระบบ',
+    description: 'หมวดหมู่งานซ่อม ระดับความสำคัญ (SLA) และค่าสถานะ',
+    keys: ['maintenance_categories', 'priorities', 'status_values'],
+  },
+];
+
+export const reportGroupOrder: { label: string; keys: string[] }[] = [
+  {
+    label: 'จัดการทรัพย์สิน',
+    keys: ['assets', 'asset_assignments', 'asset_movements', 'asset_disposals'],
+  },
+  {
+    label: 'ไอทีและซอฟต์แวร์',
+    keys: ['software', 'software_installations', 'software_licenses', 'license_allocations'],
+  },
+  {
+    label: 'ซ่อมบำรุงและคลังอะไหล่',
+    keys: [
+      'maintenance_requests',
+      'work_orders',
+      'pm_plans',
+      'spare_parts',
+      'inventory_transactions',
+    ],
+  },
+  {
+    label: 'จัดซื้อ สัญญา และการเงิน',
+    keys: ['vendors', 'purchase_records', 'contracts', 'warranties', 'depreciation_records'],
+  },
+];
+
+const MASTER_DATA_KEYS = masterDataSections.flatMap((s) => s.keys);
+const REPORT_MODULE_KEYS = reportGroupOrder.flatMap((g) => g.keys);
+
 export const navGroups: NavGroupDef[] = [
   {
     id: 'it',
@@ -344,6 +405,7 @@ export const navGroups: NavGroupDef[] = [
         label: 'รายงาน',
         path: '/reports',
         icon: 'reports',
+        anyPermModules: REPORT_MODULE_KEYS,
         keywords: 'report export excel รายงาน ส่งออก',
       },
       {
@@ -380,6 +442,7 @@ export const navGroups: NavGroupDef[] = [
         label: 'ข้อมูลหลัก',
         path: '/admin/master-data',
         icon: 'master-data',
+        anyPermModules: MASTER_DATA_KEYS,
         keywords: 'master data company site building location department employee category brand model ข้อมูลหลัก',
       },
       {
@@ -416,63 +479,33 @@ export const navGroups: NavGroupDef[] = [
   },
 ];
 
-export const masterDataSections: {
-  id: string;
-  title: string;
-  description: string;
-  keys: string[];
-}[] = [
-  {
-    id: 'org',
-    title: 'โครงสร้างองค์กรและสถานที่',
-    description: 'บริษัท สาขา อาคาร สถานที่ตั้ง แผนก และรายชื่อพนักงาน',
-    keys: ['companies', 'sites', 'buildings', 'locations', 'departments', 'employees'],
-  },
-  {
-    id: 'catalog',
-    title: 'หมวดหมู่และข้อมูลทรัพย์สิน',
-    description: 'หมวดหมู่ ยี่ห้อ รุ่น ผู้ผลิต และหน่วยนับสำหรับทะเบียนและคลังอะไหล่',
-    keys: [
-      'asset_categories',
-      'asset_subcategories',
-      'brands',
-      'asset_models',
-      'manufacturers',
-      'units',
-    ],
-  },
-  {
-    id: 'operations',
-    title: 'การตั้งค่างานซ่อมและระบบ',
-    description: 'หมวดหมู่งานซ่อม ระดับความสำคัญ (SLA) และค่าสถานะ',
-    keys: ['maintenance_categories', 'priorities', 'status_values'],
-  },
-];
+const masterDataKeySet = new Set(MASTER_DATA_KEYS);
 
-export const reportGroupOrder: { label: string; keys: string[] }[] = [
-  {
-    label: 'จัดการทรัพย์สิน',
-    keys: ['assets', 'asset_assignments', 'asset_movements', 'asset_disposals'],
-  },
-  {
-    label: 'ไอทีและซอฟต์แวร์',
-    keys: ['software', 'software_installations', 'software_licenses', 'license_allocations'],
-  },
-  {
-    label: 'ซ่อมบำรุงและคลังอะไหล่',
-    keys: [
-      'maintenance_requests',
-      'work_orders',
-      'pm_plans',
-      'spare_parts',
-      'inventory_transactions',
-    ],
-  },
-  {
-    label: 'จัดซื้อ สัญญา และการเงิน',
-    keys: ['vendors', 'purchase_records', 'contracts', 'warranties', 'depreciation_records'],
-  },
-];
+export function breadcrumbsForModule(
+  moduleKey: string,
+  title: string,
+  pathname?: string,
+): { label: string; to?: string }[] {
+  if (masterDataKeySet.has(moduleKey)) {
+    return [
+      { label: 'ตั้งค่าและผู้ดูแลระบบ' },
+      { label: 'ข้อมูลหลัก', to: '/admin/master-data' },
+      { label: title },
+    ];
+  }
+  const modPath = pathname || byKey[moduleKey]?.path || '';
+  for (const group of navGroups) {
+    for (const item of group.items) {
+      if (item.path === modPath || item.permModule === moduleKey) {
+        return [{ label: group.label }, { label: title }];
+      }
+      if (item.subRoutes?.some((sr) => sr.path === modPath || sr.permModule === moduleKey)) {
+        return [{ label: group.label }, { label: title }];
+      }
+    }
+  }
+  return [{ label: title }];
+}
 
 function isSubRoutePermitted(route: NavSubRoute, grants: Grant[]): boolean {
   if (!route.permModule) return true;

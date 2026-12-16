@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { format } from 'date-fns';
-import { ChevronDown, Search } from 'lucide-react';
+import { ChevronDown, Search, X } from 'lucide-react';
 import type { Field, Module, Row, Value } from '../types/domain';
 import { get, list } from '../services/data';
 import { usePriorities } from '../services/settings';
@@ -37,11 +37,19 @@ export function ReferenceSelect({
   value,
   onChange,
   filters,
+  id,
+  ariaInvalid,
+  ariaDescribedBy,
+  compact = false,
 }: {
   field: Field;
   value: string;
   onChange: (v: string) => void;
   filters?: Record<string, string>;
+  id?: string;
+  ariaInvalid?: boolean;
+  ariaDescribedBy?: string;
+  compact?: boolean;
 }) {
   const [search, setSearch] = useState('');
   const [debounced, setDebounced] = useState('');
@@ -87,21 +95,37 @@ export function ReferenceSelect({
         : String(row.name ?? row.code ?? row.description ?? row.id);
 
   const isTruncated = Boolean(data && data.count > data.rows.length);
+  const showSearchBox = !compact && (search.length > 0 || (data?.count ?? 0) > 12);
 
   return (
     <div className="reference">
-      <div className="reference-search">
-        <Search size={14} />
-        <input
-          aria-label={'ค้นหา' + field.label}
-          placeholder="พิมพ์เพื่อกรองตัวเลือก…"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
-      </div>
+      {showSearchBox && (
+        <div className="reference-search">
+          <Search size={14} aria-hidden="true" />
+          <input
+            aria-label={'ค้นหา' + field.label}
+            placeholder="พิมพ์เพื่อกรองตัวเลือก…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          {search && (
+            <button
+              type="button"
+              className="search-clear"
+              aria-label="ล้างคำค้นตัวเลือก"
+              onClick={() => setSearch('')}
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+      )}
       <select
+        id={id}
         required={field.required}
-        aria-label={field.label}
+        aria-label={id ? undefined : field.label}
+        aria-invalid={ariaInvalid || undefined}
+        aria-describedby={ariaDescribedBy}
         value={value}
         onChange={(e) => onChange(e.target.value)}
       >
@@ -117,7 +141,7 @@ export function ReferenceSelect({
           </option>
         ))}
       </select>
-      {isFetching && <small className="muted">กำลังค้นหา…</small>}
+      {isFetching && showSearchBox && <small className="muted">กำลังค้นหา…</small>}
       {!isFetching && data && data.rows.length === 0 && (
         <small className="muted">ไม่พบตัวเลือกที่ตรงกัน</small>
       )}
@@ -126,7 +150,11 @@ export function ReferenceSelect({
           แสดง {data.rows.length} จาก {data.count.toLocaleString('th-TH')} รายการ — พิมพ์ด้านบนเพื่อค้นหาเพิ่มเติม
         </small>
       )}
-      {isError && <small className="field-error">โหลดตัวเลือกไม่สำเร็จ</small>}
+      {isError && (
+        <small className="field-error" role="alert">
+          โหลดตัวเลือกไม่สำเร็จ
+        </small>
+      )}
     </div>
   );
 }
@@ -229,8 +257,16 @@ export function RecordForm({
     formState: { errors, isDirty },
   } = useForm({ resolver: zodResolver(schemaFor({ ...module, fields })), defaultValues });
 
+  const formUid = useId();
   const hasItData = Boolean(
-    record?.it_type || record?.hostname || record?.ip_address || record?.mac_address,
+    record?.it_type ||
+      record?.hostname ||
+      record?.ip_address ||
+      record?.mac_address ||
+      defaults?.it_type ||
+      defaults?.hostname ||
+      defaults?.ip_address ||
+      defaults?.mac_address,
   );
   const [showItSpecs, setShowItSpecs] = useState(hasItData);
   const [confirmClose, setConfirmClose] = useState(false);
@@ -318,21 +354,52 @@ export function RecordForm({
       }
     }
 
+    const hasError = Boolean(errors[field.key]);
+    const fieldId = `${formUid}-${field.key}`;
+    const errorId = hasError ? `${fieldId}-err` : undefined;
+
+    if (field.ref) {
+      return (
+        <div className="field-group" key={field.key}>
+          <label htmlFor={fieldId}>
+            {field.label}
+            {field.required && <span className="required"> *</span>}
+          </label>
+          <ReferenceSelect
+            id={fieldId}
+            field={field}
+            value={String(watch(field.key) ?? '')}
+            filters={cascadeFiltersFor(field)}
+            ariaInvalid={hasError}
+            ariaDescribedBy={errorId}
+            onChange={(v) => handleFieldChange(field.key, v)}
+          />
+          {hasError && (
+            <small id={errorId} className="field-error" role="alert">
+              {String(errors[field.key]?.message)}
+            </small>
+          )}
+        </div>
+      );
+    }
+
     return (
       <label className={field.type === 'textarea' ? 'full' : ''} key={field.key}>
         {field.label}
         {field.required && <span className="required"> *</span>}
-        {field.ref ? (
-          <ReferenceSelect
-            field={field}
-            value={String(watch(field.key) ?? '')}
-            filters={cascadeFiltersFor(field)}
-            onChange={(v) => handleFieldChange(field.key, v)}
+        {field.type === 'textarea' ? (
+          <textarea
+            rows={3}
+            aria-invalid={hasError || undefined}
+            aria-describedby={errorId}
+            {...register(field.key)}
           />
-        ) : field.type === 'textarea' ? (
-          <textarea rows={3} {...register(field.key)} />
         ) : selectOptions ? (
-          <select {...register(field.key)}>
+          <select
+            aria-invalid={hasError || undefined}
+            aria-describedby={errorId}
+            {...register(field.key)}
+          >
             {!field.required && <option value="">ไม่ระบุ</option>}
             {selectOptions.map((o) => (
               <option key={o} value={o}>
@@ -344,11 +411,15 @@ export function RecordForm({
           <input
             type={field.type === 'boolean' ? 'checkbox' : (field.type ?? 'text')}
             step={field.type === 'number' ? 'any' : undefined}
+            aria-invalid={hasError || undefined}
+            aria-describedby={errorId}
             {...register(field.key)}
           />
         )}
-        {errors[field.key] && (
-          <small className="field-error">{String(errors[field.key]?.message)}</small>
+        {hasError && (
+          <small id={errorId} className="field-error" role="alert">
+            {String(errors[field.key]?.message)}
+          </small>
         )}
       </label>
     );
@@ -370,6 +441,7 @@ export function RecordForm({
         title={(record ? 'แก้ไข' : 'เพิ่ม') + module.singular}
         onClose={requestClose}
         busy={busy}
+        size={isAssetForm ? 'lg' : 'md'}
       >
       <form
         onSubmit={handleSubmit((data) => {

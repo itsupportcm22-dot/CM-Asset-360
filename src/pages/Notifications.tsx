@@ -3,7 +3,15 @@ import { useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
 import { CheckCheck } from 'lucide-react';
-import { PageHeader, StatusBadge, EmptyState, ErrorState, LoadingSkeleton } from '../components/ui';
+import {
+  PageHeader,
+  StatusBadge,
+  EmptyState,
+  ErrorState,
+  LoadingSkeleton,
+  SearchInput,
+} from '../components/ui';
+import { t } from '../lib/locale';
 import { useAlerts, readAlert, readAllAlerts } from '../services/alerts';
 
 type AlertCategory = 'all' | 'pm' | 'sla' | 'expiring' | 'stock' | 'assigned';
@@ -60,7 +68,10 @@ export default function Notifications() {
     return allAlerts.filter((r) => {
       if (unread && r.is_read) return false;
       if (!activeMatcher(String(r.kind ?? ''))) return false;
-      if (q && !String(r.name ?? '').toLowerCase().includes(q)) return false;
+      if (q) {
+        const hay = `${String(r.name ?? '')} ${t(String(r.kind ?? ''))} ${String(r.kind ?? '')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
   }, [allAlerts, unread, category, search]);
@@ -91,19 +102,8 @@ export default function Notifications() {
       <PageHeader
         title="ศูนย์แจ้งเตือน"
         description="เรียงลำดับตามความเร่งด่วน (SLA → PM เกินกำหนด → สต็อกต่ำ → งานมอบหมาย → ใกล้หมดอายุ)"
-        breadcrumbs={[{ label: 'ข้อมูลและรายงาน' }, { label: 'การแจ้งเตือน' }]}
+        breadcrumbs={[{ label: 'รายงานและแจ้งเตือน' }, { label: 'การแจ้งเตือน' }]}
       >
-        <label className="check-row" style={{ margin: 0 }}>
-          <input
-            type="checkbox"
-            checked={unread}
-            onChange={(e) => {
-              setUnread(e.target.checked);
-              setPage(0);
-            }}
-          />
-          เฉพาะที่ยังไม่อ่าน
-        </label>
         {scopedUnreadIds.length > 0 && (
           <button
             type="button"
@@ -128,7 +128,7 @@ export default function Notifications() {
               ? 'กำลังบันทึก…'
               : category === 'all' && !search.trim()
                 ? `อ่านทั้งหมด (${scopedUnreadIds.length})`
-                : `อ่านทั้งหมดในหน้านี้ (${scopedUnreadIds.length})`}
+                : `อ่านทั้งหมดในหมวดนี้ (${scopedUnreadIds.length})`}
           </button>
         )}
       </PageHeader>
@@ -151,29 +151,27 @@ export default function Notifications() {
       </div>
       <section className="panel padded">
         {allAlerts.length > 0 && (
-          <div className="table-toolbar" style={{ padding: '0 0 12px' }}>
-            <div className="search-input">
+          <div className="table-toolbar" style={{ padding: '0 0 12px', flexWrap: 'wrap' }}>
+            <SearchInput
+              ariaLabel="ค้นหาการแจ้งเตือน"
+              placeholder="ค้นหารหัสทรัพย์สิน ใบงาน ประเภทแจ้งเตือน หรืออะไหล่…"
+              value={search}
+              onChange={(val) => {
+                setSearch(val);
+                setPage(0);
+              }}
+            />
+            <label className="check-row" style={{ margin: 0 }}>
               <input
-                aria-label="ค้นหาการแจ้งเตือน"
-                placeholder="ค้นหารหัสทรัพย์สิน ใบงาน ชื่อสัญญา หรืออะไหล่…"
-                value={search}
+                type="checkbox"
+                checked={unread}
                 onChange={(e) => {
-                  setSearch(e.target.value);
+                  setUnread(e.target.checked);
                   setPage(0);
                 }}
               />
-            </div>
-            {search.trim() && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearch('');
-                  setPage(0);
-                }}
-              >
-                ล้างคำค้น
-              </button>
-            )}
+              เฉพาะที่ยังไม่อ่าน
+            </label>
           </div>
         )}
         {query.isLoading ? (
@@ -183,7 +181,21 @@ export default function Notifications() {
         ) : !allAlerts.length ? (
           <EmptyState text="ไม่มีการแจ้งเตือนในขณะนี้" />
         ) : !items.length ? (
-          <EmptyState text="ไม่มีการแจ้งเตือนในหมวดหรือคำค้นนี้" />
+          <EmptyState text="ไม่มีการแจ้งเตือนในหมวดหรือคำค้นนี้">
+            {(search.trim() || unread || category !== 'all') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch('');
+                  setUnread(false);
+                  setCategory('all');
+                  setPage(0);
+                }}
+              >
+                ล้างตัวกรองทั้งหมด
+              </button>
+            )}
+          </EmptyState>
         ) : (
           <>
             {pageItems.map((r) => (

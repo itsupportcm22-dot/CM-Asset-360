@@ -18,13 +18,15 @@ export function parseAssetPathFromScan(raw: string): string | null {
   return null;
 }
 
+type ScanDetectResult = void | boolean | { ok: boolean; message?: string };
+
 export function Scanner({
   onClose,
   onDetectAssetId,
   continuous = false,
 }: {
   onClose: () => void;
-  onDetectAssetId?: (assetId: string) => void;
+  onDetectAssetId?: (assetId: string) => ScanDetectResult | Promise<ScanDetectResult>;
   continuous?: boolean;
 }) {
   const video = useRef<HTMLVideoElement>(null);
@@ -57,12 +59,26 @@ export function Scanner({
       const directPath = parseAssetPathFromScan(value);
       if (directPath) {
         const assetId = directPath.replace('/assets/', '');
-        if (onDetectRef.current) onDetectRef.current(assetId);
-        else navigate(directPath);
-        if (continuous && onDetectRef.current) {
-          setMessage(`สแกนรหัสแล้ว — พร้อมสแกนรายการถัดไป`);
-          setManual('');
-          return false;
+        if (onDetectRef.current) {
+          setSearching(true);
+          try {
+            const res = await onDetectRef.current(assetId);
+            if (continuous) {
+              const feedback =
+                res && typeof res === 'object' && 'message' in res && res.message
+                  ? res.message
+                  : res === false
+                    ? `ไม่พบข้อมูลทรัพย์สินสำหรับรหัสนี้`
+                    : `สแกนรหัสแล้ว — พร้อมสแกนรายการถัดไป`;
+              setMessage(feedback);
+              if (!(res && typeof res === 'object' && !res.ok) && res !== false) setManual('');
+              return false;
+            }
+          } finally {
+            setSearching(false);
+          }
+        } else {
+          navigate(directPath);
         }
         onCloseRef.current();
         return true;
@@ -84,12 +100,23 @@ export function Scanner({
             ),
           ) ?? (res.rows.length === 1 ? res.rows[0] : null);
         if (exact) {
-          if (onDetectRef.current) onDetectRef.current(exact.id);
-          else navigate('/assets/' + exact.id);
-          if (continuous && onDetectRef.current) {
-            setMessage(`พบ ${exact.code ?? exact.name} — พร้อมสแกนรายการถัดไป`);
-            setManual('');
-            return false;
+          if (onDetectRef.current) {
+            const detectRes = await onDetectRef.current(exact.id);
+            if (continuous) {
+              const feedback =
+                detectRes && typeof detectRes === 'object' && 'message' in detectRes && detectRes.message
+                  ? detectRes.message
+                  : detectRes === false
+                    ? `ไม่พบ ${exact.code ?? exact.name} ในรอบตรวจนับนี้`
+                    : `พบ ${exact.code ?? exact.name} — พร้อมสแกนรายการถัดไป`;
+              setMessage(feedback);
+              if (!(detectRes && typeof detectRes === 'object' && !detectRes.ok) && detectRes !== false) {
+                setManual('');
+              }
+              return false;
+            }
+          } else {
+            navigate('/assets/' + exact.id);
           }
           onCloseRef.current();
           return true;
@@ -131,17 +158,20 @@ export function Scanner({
           await video.current.play();
         }
         setCameraReady(true);
-        setMessage(
-          continuous
-            ? 'โหมดสแกนต่อเนื่อง · หันกล้องไปที่ป้ายทรัพย์สินทีละชิ้น'
-            : 'หันกล้องไปที่คิวอาร์โค้ดหรือบาร์โค้ดบนป้ายทรัพย์สิน',
-        );
-
         const ctor = (window as unknown as { BarcodeDetector?: DetectorConstructor })
           .BarcodeDetector;
         const nativeDetector = ctor
           ? new ctor({ formats: ['qr_code', 'code_128', 'code_39', 'ean_13', 'ean_8', 'upc_a'] })
           : null;
+        setMessage(
+          continuous
+            ? nativeDetector
+              ? 'โหมดสแกนต่อเนื่อง · หันกล้องไปที่ป้ายทรัพย์สินทีละชิ้น'
+              : 'โหมดสแกนต่อเนื่อง · เบราว์เซอร์นี้รองรับสแกนคิวอาร์โค้ดผ่านกล้อง (หากใช้บาร์โค้ดแท่งให้พิมพ์หรือยิงปืน USB ด้านล่าง)'
+            : nativeDetector
+              ? 'หันกล้องไปที่คิวอาร์โค้ดหรือบาร์โค้ดบนป้ายทรัพย์สิน'
+              : 'หันกล้องไปที่คิวอาร์โค้ดบนป้ายทรัพย์สิน (หากใช้บาร์โค้ดแท่งให้พิมพ์หรือยิงปืน USB ด้านล่าง)',
+        );
         // Load pure-JS jsQR fallback automatically on iOS Safari / Firefox / unsupported browsers.
         const jsQR = nativeDetector ? null : (await import('jsqr')).default;
 
@@ -278,7 +308,11 @@ export function Scanner({
           </label>
           <button className="primary" disabled={searching}>
             <Search size={16} />
-            {searching ? 'กำลังค้นหา…' : 'เปิดข้อมูลทรัพย์สิน'}
+            {searching
+              ? 'กำลังค้นหา…'
+              : onDetectAssetId
+                ? 'บันทึกตรวจพบ'
+                : 'เปิดข้อมูลทรัพย์สิน'}
           </button>
         </div>
       </form>

@@ -70,6 +70,7 @@ export function PrintDocumentModal({
     <Modal
       title={kind === 'handover' ? 'ตัวอย่างเอกสาร · ใบส่งมอบ / รับคืนทรัพย์สิน' : 'ตัวอย่างเอกสาร · ใบงานซ่อมบำรุง'}
       onClose={onClose}
+      size="lg"
     >
       <div className="print-doc-sheet">
         <header className="print-doc-header">
@@ -403,7 +404,7 @@ export function PrintListModal({
   const labelMaps = dataQuery.data?.labelMaps ?? {};
 
   return (
-    <Modal title={`ตัวอย่างก่อนพิมพ์ · ${module.title}`} onClose={onClose}>
+    <Modal title={`ตัวอย่างก่อนพิมพ์ · ${module.title}`} onClose={onClose} size="xl">
       {dataQuery.isPending ? (
         <LoadingSkeleton />
       ) : dataQuery.isError ? (
@@ -545,7 +546,7 @@ export function PrintDepreciationModal({
   }
 
   return (
-    <Modal title="ตัวอย่างก่อนพิมพ์ · งบค่าเสื่อมราคาทรัพย์สิน" onClose={onClose}>
+    <Modal title="ตัวอย่างก่อนพิมพ์ · งบค่าเสื่อมราคาทรัพย์สิน" onClose={onClose} size="xl">
       <div className="print-doc-sheet print-list-sheet">
         <header className="print-doc-header">
           <div className="print-doc-brand">
@@ -731,7 +732,7 @@ export function PrintStocktakeModal({
   const foundPct = counts.total > 0 ? Math.round((counts.found / counts.total) * 100) : 0;
 
   return (
-    <Modal title="ตัวอย่างก่อนพิมพ์ · รายงานผลการตรวจนับทรัพย์สิน" onClose={onClose}>
+    <Modal title="ตัวอย่างก่อนพิมพ์ · รายงานผลการตรวจนับทรัพย์สิน" onClose={onClose} size="xl">
       <div className="print-doc-sheet print-list-sheet">
         <header className="print-doc-header">
           <div className="print-doc-brand">
@@ -756,7 +757,13 @@ export function PrintStocktakeModal({
                 <strong>{String(session.name ?? '—')}</strong>
               </td>
               <th>สถานะรอบตรวจนับ</th>
-              <td>{t(String(session.status ?? 'Open'))}</td>
+              <td>
+                {session.status === 'Completed'
+                  ? 'ปิดรอบแล้ว'
+                  : session.status === 'Open'
+                    ? 'กำลังตรวจนับ'
+                    : t(String(session.status ?? 'Open'))}
+              </td>
             </tr>
             <tr>
               <th>ขอบเขตการตรวจนับ</th>

@@ -1,31 +1,56 @@
 import type { Row } from '../types/domain';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { getMany, list } from '../services/data';
 import { useAuth } from '../app/auth';
 import { can } from '../lib/permissions';
-import { PageHeader, LoadingSkeleton, ErrorState, StatusBadge, EmptyState } from '../components/ui';
+import {
+  PageHeader,
+  LoadingSkeleton,
+  ErrorState,
+  StatusBadge,
+  EmptyState,
+  SearchInput,
+} from '../components/ui';
 import { ReferenceSelect } from '../components/RecordForm';
 import { money } from '../lib/theme';
 import { formatDate } from '../lib/locale';
 
+type HistoryType = 'all' | 'Request' | 'Work order' | 'PM plan';
+
 export default function History() {
   const { grants } = useAuth();
-  const [asset, setAsset] = useState('');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const asset = searchParams.get('asset') ?? '';
+  const typeParam = (searchParams.get('type') as HistoryType) || 'all';
+  const [search, setSearch] = useState('');
+
+  const canRequests = can(grants, 'maintenance_requests', 'view');
+  const canOrders = can(grants, 'work_orders', 'view');
+  const canPlans = can(grants, 'pm_plans', 'view');
+  const hasAnyPerm = canRequests || canOrders || canPlans;
+
+  const setParam = (key: string, value: string) => {
+    const next = new URLSearchParams(searchParams);
+    if (value && value !== 'all') next.set(key, value);
+    else next.delete(key);
+    setSearchParams(next, { replace: true });
+  };
 
   const query = useQuery({
-    queryKey: ['maintenance-timeline', asset, grants.length],
+    queryKey: ['maintenance-timeline', asset, canRequests, canOrders, canPlans],
+    enabled: hasAnyPerm,
     queryFn: async (): Promise<{ items: Row[]; assetMap: Record<string, string> }> => {
       const filters: Record<string, string> = asset ? { asset_id: asset } : {};
       const [requests, orders, plans] = await Promise.all([
-        can(grants, 'maintenance_requests', 'view')
+        canRequests
           ? list('maintenance_requests', { filters, size: 100 })
           : Promise.resolve({ rows: [] as Row[], count: 0 }),
-        can(grants, 'work_orders', 'view')
+        canOrders
           ? list('work_orders', { filters, size: 100 })
           : Promise.resolve({ rows: [] as Row[], count: 0 }),
-        can(grants, 'pm_plans', 'view')
+        canPlans
           ? list('pm_plans', { filters, size: 100 })
           : Promise.resolve({ rows: [] as Row[], count: 0 }),
       ]);
@@ -55,7 +80,9 @@ export default function History() {
 
       const assetIds = items.map((r) => String(r.asset_id ?? '')).filter(Boolean);
       const fetchedAssets =
-        assetIds.length && can(grants, 'assets', 'view') ? await getMany('assets', assetIds) : [];
+        assetIds.length && can(grants, 'assets', 'view')
+          ? await getMany('assets', assetIds, 'id,code,name')
+          : [];
       const assetMap = Object.fromEntries(
         fetchedAssets.map((a) => [a.id, `${a.code ?? ''} · ${a.name ?? a.id}`]),
       );
@@ -63,39 +90,93 @@ export default function History() {
     },
   });
 
+  const visibleItems = useMemo(() => {
+    const rows = query.data?.items ?? [];
+    const assetMap = query.data?.assetMap ?? {};
+    const q = search.trim().toLowerCase();
+    return rows.filter((r) => {
+      if (typeParam !== 'all' && r.type !== typeParam) return false;
+      if (!q) return true;
+      const assetLabel = r.asset_id ? (assetMap[String(r.asset_id)] ?? '') : '';
+      return [r.code, r.title, r.issue_type, r.description, r.repair_details, r.instructions, assetLabel].some(
+        (v) => v && String(v).toLowerCase().includes(q),
+      );
+    });
+  }, [query.data, typeParam, search]);
+
+  if (!hasAnyPerm) {
+    return <EmptyState text="คุณไม่มีสิทธิ์เข้าถึงประวัติซ่อมบำรุง" />;
+  }
+
+  const hasFilters = Boolean(asset || typeParam !== 'all' || search.trim());
+
   return (
     <>
       <PageHeader
         title="ประวัติซ่อมบำรุง"
         description="ติดตามการแจ้งซ่อม งานแก้ไข และงานบำรุงรักษาตามลำดับเวลา"
-        breadcrumbs={[{ label: 'งานซ่อมบำรุง' }, { label: 'ประวัติซ่อมบำรุง' }]}
+        breadcrumbs={[{ label: 'ซ่อมบำรุงและคลังอะไหล่' }, { label: 'ประวัติซ่อมบำรุง' }]}
       />
       <section className="panel padded">
-        {can(grants, 'assets', 'view') && (
-          <label style={{ maxWidth: 420 }}>
-            กรองตามทรัพย์สิน
-            <ReferenceSelect
-              field={{ key: 'asset_id', label: 'ทรัพย์สิน', ref: 'assets' }}
-              value={asset}
-              onChange={setAsset}
+        <div className="filters import-module-bar">
+          <div style={{ minWidth: 220, flex: '1 1 220px' }}>
+            <SearchInput
+              ariaLabel="ค้นหาประวัติซ่อมบำรุง"
+              placeholder="ค้นหารหัส อาการ รายละเอียด หรือชื่อทรัพย์สิน…"
+              value={search}
+              onChange={setSearch}
             />
+          </div>
+          {can(grants, 'assets', 'view') && (
+            <div className="field-group" style={{ minWidth: 240 }}>
+              <label>กรองตามทรัพย์สิน</label>
+              <ReferenceSelect
+                compact
+                field={{ key: 'asset_id', label: 'ทรัพย์สิน', ref: 'assets' }}
+                value={asset}
+                onChange={(v) => setParam('asset', v)}
+              />
+            </div>
+          )}
+          <label>
+            ประเภทเหตุการณ์
+            <select
+              value={typeParam}
+              onChange={(e) => setParam('type', e.target.value)}
+            >
+              <option value="all">ทุกประเภท</option>
+              {canRequests && <option value="Request">รายการแจ้งซ่อม</option>}
+              {canOrders && <option value="Work order">ใบงานซ่อม</option>}
+              {canPlans && <option value="PM plan">แผนบำรุงรักษา (PM)</option>}
+            </select>
           </label>
-        )}
+          {hasFilters && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearch('');
+                setSearchParams({}, { replace: true });
+              }}
+            >
+              ล้างตัวกรอง
+            </button>
+          )}
+        </div>
         <p className="muted" style={{ marginTop: 10 }}>
-          แสดง 100 รายการล่าสุดต่อประเภท ใช้หน้ารายงานเพื่อส่งออกประวัติทั้งหมด
+          แสดง {visibleItems.length.toLocaleString('th-TH')} รายการ (สูงสุด 100 รายการล่าสุดต่อประเภท) ใช้หน้ารายงานเพื่อส่งออกประวัติทั้งหมด
         </p>
         {query.isLoading ? (
           <LoadingSkeleton />
         ) : query.isError ? (
           <ErrorState retry={() => void query.refetch()} />
-        ) : query.data?.items.length ? (
-          query.data.items.map((r) => (
+        ) : visibleItems.length ? (
+          visibleItems.map((r) => (
             <article className="timeline-item" key={String(r.type) + r.id}>
               <div className="section-heading">
                 <div className="actions">
                   <StatusBadge value={r.type} />
                   {r.status && <StatusBadge value={r.status} />}
-                  {r.asset_id && query.data.assetMap[String(r.asset_id)] && (
+                  {r.asset_id && query.data?.assetMap[String(r.asset_id)] && (
                     <Link className="muted" to={'/assets/' + r.asset_id}>
                       {query.data.assetMap[String(r.asset_id)]}
                     </Link>
@@ -132,7 +213,21 @@ export default function History() {
             </article>
           ))
         ) : (
-          <EmptyState />
+          <EmptyState
+            text={hasFilters ? 'ไม่พบประวัติซ่อมบำรุงที่ตรงกับตัวกรอง' : 'ยังไม่มีประวัติซ่อมบำรุงในระบบ'}
+          >
+            {hasFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch('');
+                  setSearchParams({}, { replace: true });
+                }}
+              >
+                ล้างตัวกรอง
+              </button>
+            )}
+          </EmptyState>
         )}
       </section>
     </>

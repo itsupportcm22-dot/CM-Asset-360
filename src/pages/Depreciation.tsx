@@ -2,8 +2,12 @@ import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Calculator,
   Download,
+  ExternalLink,
   Pencil,
   Plus,
   Printer,
@@ -28,6 +32,7 @@ import {
   LoadingSkeleton,
   MetricCard,
   PageHeader,
+  SearchInput,
 } from '../components/ui';
 import { RecordForm } from '../components/RecordForm';
 import { PrintDepreciationModal } from '../components/PrintDocuments';
@@ -42,13 +47,17 @@ export default function Depreciation() {
   const [search, setSearch] = useState('');
   const [siteFilter, setSiteFilter] = useState('');
   const [deptFilter, setDeptFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'' | 'active' | 'done'>('');
+  const [sortKey, setSortKey] = useState<'code' | 'start_date' | 'cost' | 'book' | 'progress'>('book');
+  const [sortAsc, setSortAsc] = useState(false);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(50);
   const [printOpen, setPrintOpen] = useState(false);
   const [editing, setEditing] = useState<Row | 'new' | null>(null);
   const [deleting, setDeleting] = useState<Row | null>(null);
   const [autoConfirmOpen, setAutoConfirmOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<'auto' | 'export' | 'save' | 'delete' | null>(null);
+  const busy = busyAction !== null;
 
   const canView = can(grants, 'depreciation_records', 'view');
   const canCreate = can(grants, 'depreciation_records', 'create');
@@ -131,15 +140,40 @@ export default function Depreciation() {
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return enriched.filter(({ rec, asset, siteId, siteName, deptId, deptName }) => {
+    const listRows = enriched.filter(({ rec, asset, siteId, siteName, deptId, deptName, calc }) => {
       if (siteFilter && siteId !== siteFilter) return false;
       if (deptFilter && deptId !== deptFilter) return false;
+      if (statusFilter === 'active' && calc.remaining <= 0) return false;
+      if (statusFilter === 'done' && calc.remaining > 0) return false;
       if (!q) return true;
       return [asset?.code, asset?.name, siteName, deptName, rec.start_date].some(
         (v) => v && String(v).toLowerCase().includes(q),
       );
     });
-  }, [enriched, siteFilter, deptFilter, search]);
+    const dir = sortAsc ? 1 : -1;
+    return [...listRows].sort((a, b) => {
+      if (sortKey === 'code') {
+        return String(a.asset?.code ?? '').localeCompare(String(b.asset?.code ?? ''), undefined, {
+          numeric: true,
+        }) * dir;
+      }
+      if (sortKey === 'start_date') {
+        return String(a.rec.start_date ?? '').localeCompare(String(b.rec.start_date ?? '')) * dir;
+      }
+      if (sortKey === 'cost') return (a.cost - b.cost) * dir;
+      if (sortKey === 'progress') return (a.progressPct - b.progressPct) * dir;
+      return (a.calc.book - b.calc.book) * dir;
+    });
+  }, [enriched, siteFilter, deptFilter, statusFilter, search, sortKey, sortAsc]);
+
+  function toggleSort(nextKey: 'code' | 'start_date' | 'cost' | 'book' | 'progress') {
+    if (sortKey === nextKey) setSortAsc((v) => !v);
+    else {
+      setSortKey(nextKey);
+      setSortAsc(nextKey === 'code' || nextKey === 'start_date');
+    }
+    setPage(0);
+  }
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, totalPages - 1);
@@ -199,7 +233,7 @@ export default function Depreciation() {
   if (!canView) return <EmptyState text="ไม่มีสิทธิ์เข้าถึงข้อมูลค่าเสื่อมราคา" />;
 
   async function saveRecord(values: Record<string, Value | undefined>) {
-    setBusy(true);
+    setBusyAction('save');
     try {
       await save(
         'depreciation_records',
@@ -212,13 +246,13 @@ export default function Depreciation() {
     } catch (e) {
       toast.error(friendlyError(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
   async function confirmDelete() {
     if (!deleting) return;
-    setBusy(true);
+    setBusyAction('delete');
     try {
       await remove('depreciation_records', deleting.id);
       setDeleting(null);
@@ -227,13 +261,13 @@ export default function Depreciation() {
     } catch (e) {
       toast.error(friendlyError(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
   async function autoCreateMissing() {
     if (!missingAssets.length) return;
-    setBusy(true);
+    setBusyAction('auto');
     try {
       const batch = missingAssets.map((a) => ({
         asset_id: a.id,
@@ -249,13 +283,13 @@ export default function Depreciation() {
     } catch (e) {
       toast.error(friendlyError(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
   async function exportAccountingExcel() {
     if (!filtered.length || !canExport) return;
-    setBusy(true);
+    setBusyAction('export');
     try {
       await audit('depreciation_records', 'EXPORT');
       const XLSX = await import('xlsx');
@@ -297,7 +331,7 @@ export default function Depreciation() {
     } catch (e) {
       toast.error(friendlyError(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
@@ -311,7 +345,9 @@ export default function Depreciation() {
         {canCreate && missingAssets.length > 0 && (
           <button type="button" disabled={busy} onClick={() => setAutoConfirmOpen(true)}>
             <Sparkles size={15} />
-            สร้างอัตโนมัติ ({missingAssets.length} ทรัพย์สิน)
+            {busyAction === 'auto'
+              ? 'กำลังสร้าง…'
+              : `สร้างอัตโนมัติ (${missingAssets.length} ทรัพย์สิน)`}
           </button>
         )}
         {filtered.length > 0 && (
@@ -323,7 +359,7 @@ export default function Depreciation() {
         {canExport && filtered.length > 0 && (
           <button type="button" disabled={busy} onClick={() => void exportAccountingExcel()}>
             <Download size={15} />
-            ส่งออกงบ Excel
+            {busyAction === 'export' ? 'กำลังส่งออก…' : 'ส่งออกงบ Excel'}
           </button>
         )}
         {canCreate && (
@@ -369,20 +405,18 @@ export default function Depreciation() {
 
           <section className="panel">
             <div className="table-toolbar" style={{ flexWrap: 'wrap' }}>
-              <div className="search-input">
-                <input
-                  aria-label="ค้นหารายการค่าเสื่อมราคา"
-                  placeholder="ค้นหารหัสทรัพย์สิน ชื่อทรัพย์สิน สาขา แผนก…"
-                  value={search}
-                  onChange={(e) => {
-                    setSearch(e.target.value);
-                    setPage(0);
-                  }}
-                />
-              </div>
+              <SearchInput
+                ariaLabel="ค้นหารายการค่าเสื่อมราคา"
+                placeholder="ค้นหารหัสทรัพย์สิน ชื่อทรัพย์สิน สาขา แผนก…"
+                value={search}
+                onChange={(val) => {
+                  setSearch(val);
+                  setPage(0);
+                }}
+              />
               <select
                 aria-label="กรองตามสาขา"
-                style={{ width: 190 }}
+                className="toolbar-select"
                 value={siteFilter}
                 onChange={(e) => {
                   const nextSite = e.target.value;
@@ -403,7 +437,7 @@ export default function Depreciation() {
               </select>
               <select
                 aria-label="กรองตามแผนก"
-                style={{ width: 200 }}
+                className="toolbar-select"
                 value={deptFilter}
                 onChange={(e) => {
                   setDeptFilter(e.target.value);
@@ -417,12 +451,26 @@ export default function Depreciation() {
                   </option>
                 ))}
               </select>
-              {(siteFilter || deptFilter || search) && (
+              <select
+                aria-label="กรองตามสถานะค่าเสื่อม"
+                className="toolbar-select"
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value as '' | 'active' | 'done');
+                  setPage(0);
+                }}
+              >
+                <option value="">ทุกสถานะค่าเสื่อม</option>
+                <option value="active">กำลังคิดค่าเสื่อม</option>
+                <option value="done">หมดค่าเสื่อมแล้ว</option>
+              </select>
+              {(siteFilter || deptFilter || statusFilter || search) && (
                 <button
                   type="button"
                   onClick={() => {
                     setSiteFilter('');
                     setDeptFilter('');
+                    setStatusFilter('');
                     setSearch('');
                     setPage(0);
                   }}
@@ -444,7 +492,7 @@ export default function Depreciation() {
                 <input
                   type="date"
                   aria-label="คำนวณค่าเสื่อม ณ วันที่"
-                  style={{ width: 155, marginTop: 0 }}
+                  className="toolbar-date"
                   value={asOfDate}
                   onChange={(e) => setAsOfDate(e.target.value)}
                 />
@@ -452,20 +500,86 @@ export default function Depreciation() {
             </div>
 
             {!filtered.length ? (
-              <EmptyState text="ยังไม่มีรายการคำนวณค่าเสื่อมราคา กด '+ เพิ่มค่าเสื่อมราคา' หรือ 'สร้างอัตโนมัติ' เพื่อเริ่มต้น" />
+              <EmptyState
+                text={
+                  enriched.length > 0
+                    ? 'ไม่พบรายการค่าเสื่อมราคาที่ตรงกับตัวกรองที่เลือก'
+                    : "ยังไม่มีรายการคำนวณค่าเสื่อมราคา กด '+ เพิ่มค่าเสื่อมราคา' หรือ 'สร้างอัตโนมัติ' เพื่อเริ่มต้น"
+                }
+              >
+                {enriched.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSiteFilter('');
+                      setDeptFilter('');
+                      setStatusFilter('');
+                      setSearch('');
+                      setPage(0);
+                    }}
+                  >
+                    ล้างตัวกรอง
+                  </button>
+                )}
+              </EmptyState>
             ) : (
               <div className="table-scroll">
                 <table>
                   <thead>
                     <tr>
-                      <th>ทรัพย์สิน</th>
+                      <th>
+                        <button type="button" className="sort-btn" onClick={() => toggleSort('code')}>
+                          ทรัพย์สิน
+                          {sortKey === 'code' ? (
+                            sortAsc ? <ArrowUp size={13} /> : <ArrowDown size={13} />
+                          ) : (
+                            <ArrowUpDown size={13} />
+                          )}
+                        </button>
+                      </th>
                       <th>สาขา / แผนก</th>
-                      <th>เริ่มคิดค่าเสื่อม</th>
-                      <th>มูลค่าทุน</th>
+                      <th>
+                        <button type="button" className="sort-btn" onClick={() => toggleSort('start_date')}>
+                          เริ่มคิดค่าเสื่อม
+                          {sortKey === 'start_date' ? (
+                            sortAsc ? <ArrowUp size={13} /> : <ArrowDown size={13} />
+                          ) : (
+                            <ArrowUpDown size={13} />
+                          )}
+                        </button>
+                      </th>
+                      <th>
+                        <button type="button" className="sort-btn" onClick={() => toggleSort('cost')}>
+                          มูลค่าทุน
+                          {sortKey === 'cost' ? (
+                            sortAsc ? <ArrowUp size={13} /> : <ArrowDown size={13} />
+                          ) : (
+                            <ArrowUpDown size={13} />
+                          )}
+                        </button>
+                      </th>
                       <th>ค่าเสื่อม / ปี</th>
                       <th>ค่าเสื่อมสะสม</th>
-                      <th>คงเหลือ (NBV)</th>
-                      <th>ความคืบหน้า</th>
+                      <th>
+                        <button type="button" className="sort-btn" onClick={() => toggleSort('book')}>
+                          คงเหลือ (NBV)
+                          {sortKey === 'book' ? (
+                            sortAsc ? <ArrowUp size={13} /> : <ArrowDown size={13} />
+                          ) : (
+                            <ArrowUpDown size={13} />
+                          )}
+                        </button>
+                      </th>
+                      <th>
+                        <button type="button" className="sort-btn" onClick={() => toggleSort('progress')}>
+                          ความคืบหน้า
+                          {sortKey === 'progress' ? (
+                            sortAsc ? <ArrowUp size={13} /> : <ArrowDown size={13} />
+                          ) : (
+                            <ArrowUpDown size={13} />
+                          )}
+                        </button>
+                      </th>
                       <th>การดำเนินการ</th>
                     </tr>
                   </thead>
@@ -508,6 +622,16 @@ export default function Depreciation() {
                         </td>
                         <td>
                           <div className="actions">
+                            {item.rec.asset_id && can(grants, 'assets', 'view') && (
+                              <Link
+                                className="icon-button"
+                                to={'/assets/' + item.rec.asset_id}
+                                aria-label="เปิดหน้าทรัพย์สิน"
+                                title="เปิดข้อมูลทรัพย์สิน"
+                              >
+                                <ExternalLink size={15} />
+                              </Link>
+                            )}
                             {canUpdate && (
                               <button
                                 type="button"
@@ -616,6 +740,8 @@ export default function Depreciation() {
         <ConfirmDialog
           title={`สร้างตารางค่าเสื่อมราคาอัตโนมัติ (${missingAssets.length} ทรัพย์สิน)?`}
           message="ระบบจะสร้างรายการค่าเสื่อมราคาจากราคาซื้อและวันที่ซื้อของทรัพย์สินที่ยังไม่มีตาราง โดยใช้อายุใช้งานเริ่มต้น 3 ปีสำหรับอุปกรณ์ไอที, 5 ปีสำหรับทรัพย์สินทั่วไป และมูลค่าซาก 1 บาท (สามารถแก้ไขทีหลังได้)"
+          tone="primary"
+          confirmLabel="สร้างตารางค่าเสื่อม"
           busy={busy}
           onClose={() => setAutoConfirmOpen(false)}
           onConfirm={() => void autoCreateMissing()}

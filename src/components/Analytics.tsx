@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { subMonths, format } from 'date-fns';
 import { Activity, CheckCircle2, Clock, PauseCircle } from 'lucide-react';
@@ -44,11 +45,19 @@ function topWithOther(series: Series, limit = 12): Series {
   if (sorted.length <= limit) return sorted;
   const top = sorted.slice(0, limit);
   const rest = sorted.slice(limit).reduce((sum, s) => sum + s.value, 0);
-  if (rest > 0) top.push({ name: 'อื่นๆ', value: rest });
+  if (rest > 0) top.push({ name: 'อื่น ๆ', value: rest });
   return top;
 }
 
 export default function Analytics({ siteId = '' }: { siteId?: string }) {
+  const [isNarrow, setIsNarrow] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 640 : false,
+  );
+  useEffect(() => {
+    const onResize = () => setIsNarrow(window.innerWidth < 640);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
   const query = useQuery({
     queryKey: ['analytics', siteId],
     placeholderData: keepPreviousData,
@@ -280,9 +289,12 @@ export default function Analytics({ siteId = '' }: { siteId?: string }) {
                       <YAxis
                         type="category"
                         dataKey="name"
-                        width={160}
+                        width={isNarrow ? 105 : 160}
                         tick={{ fontSize: 11.5 }}
-                        tickFormatter={(v: string) => (v.length > 24 ? v.slice(0, 23) + '…' : v)}
+                        tickFormatter={(v: string) => {
+                          const lim = isNarrow ? 14 : 24;
+                          return v.length > lim ? v.slice(0, lim - 1) + '…' : v;
+                        }}
                       />
                       <Tooltip
                         formatter={(val) =>
@@ -309,7 +321,7 @@ export default function Analytics({ siteId = '' }: { siteId?: string }) {
                       <XAxis
                         dataKey="name"
                         tick={{ fontSize: 10.5 }}
-                        interval={0}
+                        interval="preserveStartEnd"
                         angle={-20}
                         textAnchor="end"
                         height={50}

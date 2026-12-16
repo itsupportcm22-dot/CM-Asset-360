@@ -370,7 +370,7 @@ export function QuickRepairModal({
                         borderRadius: 8,
                         overflow: 'hidden',
                         aspectRatio: '1 / 1',
-                        background: 'var(--bg-subtle, #f1f5f9)',
+                        background: 'var(--soft-bg)',
                       }}
                     >
                       <img

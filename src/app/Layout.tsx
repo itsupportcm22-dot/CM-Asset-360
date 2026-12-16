@@ -18,8 +18,11 @@ import {
   ClipboardCheck,
   ClipboardList,
   Database,
+  Eye,
+  EyeOff,
   FileText,
   HardDrive,
+  KeyRound,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -47,11 +50,12 @@ import {
   type NavIconName,
 } from '../lib/navigation';
 import { useAuth } from './auth';
-import { isDemo } from '../lib/supabase';
+import { isDemo, supabase } from '../lib/supabase';
+import { can } from '../lib/permissions';
 import { theme } from '../lib/theme';
 import { toast } from 'sonner';
 import { Scanner } from '../components/Scanner';
-import { LoadingSkeleton } from '../components/ui';
+import { LoadingSkeleton, Modal } from '../components/ui';
 import { CommandPalette } from '../components/CommandPalette';
 import { useAlerts } from '../services/alerts';
 import { isBackupOverdue, loadLocal, subscribeLocal } from '../services/local-store';
@@ -153,9 +157,18 @@ export default function Layout() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const closePalette = useCallback(() => setPaletteOpen(false), []);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showAccountPass, setShowAccountPass] = useState(false);
+  const [changingPass, setChangingPass] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 801px)').matches : true,
+  );
   const [menuFilter, setMenuFilter] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(loadCollapsedGroups);
   const userMenuRef = useRef<HTMLDivElement>(null);
+  const sidebarRef = useRef<HTMLElement>(null);
   const navigate = useNavigate();
   const alerts = useAlerts();
   const unread = alerts.data?.filter((a) => !a.is_read).length ?? 0;
@@ -259,9 +272,37 @@ export default function Layout() {
     return () => document.removeEventListener('keydown', onShortcut);
   }, [toggleSidebar]);
 
-  // Close user menu / mobile drawer on outside click or Escape, and open Command Palette with Ctrl+K.
   useEffect(() => {
-    const onPointerDown = (event: MouseEvent) => {
+    const mq = window.matchMedia('(min-width: 801px)');
+    const onChange = (e: MediaQueryListEvent) => {
+      setIsDesktop(e.matches);
+      if (e.matches) setMobile(false);
+    };
+    setIsDesktop(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  // Prevent keyboard Tab from reaching off-screen mobile sidebar and lock page scroll while drawer is open.
+  useEffect(() => {
+    const el = sidebarRef.current;
+    if (el) {
+      const shouldInert = !isDesktop && !mobile;
+      (el as HTMLElement & { inert: boolean }).inert = shouldInert;
+    }
+    if (!isDesktop && mobile) {
+      const prevOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+      return () => {
+        document.body.style.overflow = prevOverflow;
+      };
+    }
+    return undefined;
+  }, [isDesktop, mobile]);
+
+  // Close user menu / mobile drawer on outside click/touch or Escape, and open Command Palette with Ctrl+K.
+  useEffect(() => {
+    const onPointerDown = (event: MouseEvent | TouchEvent) => {
       if (userMenuRef.current && !userMenuRef.current.contains(event.target as Node)) {
         setUserMenuOpen(false);
       }
@@ -276,12 +317,40 @@ export default function Layout() {
       }
     };
     document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('touchstart', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('touchstart', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
   }, []);
+
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (!supabase) return;
+    if (newPassword.length < 8) {
+      toast.error('รหัสผ่านใหม่ต้องมีอย่างน้อย 8 ตัวอักษร');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      toast.error('รหัสผ่านใหม่และการยืนยันไม่ตรงกัน');
+      return;
+    }
+    setChangingPass(true);
+    try {
+      const { error } = await supabase.auth.updateUser({ password: newPassword });
+      if (error) throw new Error(error.message || 'เปลี่ยนรหัสผ่านไม่สำเร็จ');
+      toast.success('เปลี่ยนรหัสผ่านเรียบร้อยแล้ว');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setAccountModalOpen(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'เปลี่ยนรหัสผ่านไม่สำเร็จ');
+    } finally {
+      setChangingPass(false);
+    }
+  }
 
   const userInitials = initialsFor(user?.name, user?.email);
 
@@ -290,7 +359,11 @@ export default function Layout() {
       <a className="skip-link" href="#main-content">
         ข้ามไปยังเนื้อหาหลัก
       </a>
-      <aside className={'sidebar ' + (mobile ? 'mobile-open' : '')}>
+      <aside
+        ref={sidebarRef}
+        className={'sidebar ' + (mobile ? 'mobile-open' : '')}
+        aria-hidden={!isDesktop && !mobile ? true : undefined}
+      >
         <Link to="/dashboard" className="brand" title={theme.name} onClick={() => setMobile(false)}>
           <div className="brand-mark brand-mark-logo">
             <img src={theme.logo} alt={theme.name} className="brand-logo" />
@@ -382,7 +455,7 @@ export default function Layout() {
                         {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
                       </span>
                     </button>
-                    {(!isCollapsed || sidebarCollapsed) && (
+                    {(!isCollapsed || (sidebarCollapsed && isDesktop)) && (
                       <div className="nav-group-items">
                         {group.items.map((item) => {
                           const active = isNavItemActive(item, location.pathname);
@@ -471,7 +544,9 @@ export default function Layout() {
           </div>
           <div className="topbar-actions">
             <AppearanceMenu />
-            <ThemeToggle />
+            <span className="desktop-only-toggle">
+              <ThemeToggle />
+            </span>
             <button
               type="button"
               className="icon-button"
@@ -511,10 +586,29 @@ export default function Layout() {
                     </span>
                   </div>
                   <div className="user-menu-links">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        setNewPassword('');
+                        setConfirmNewPassword('');
+                        setShowAccountPass(false);
+                        setAccountModalOpen(true);
+                      }}
+                    >
+                      <KeyRound size={15} />
+                      {isDemo ? 'บัญชีผู้ใช้งาน' : 'บัญชีของฉัน / เปลี่ยนรหัสผ่าน'}
+                    </button>
                     <Link to="/notifications" onClick={() => setUserMenuOpen(false)}>
                       <Bell size={15} />
                       ศูนย์แจ้งเตือน {unread > 0 ? `(${unread})` : ''}
                     </Link>
+                    {can(grants, 'system_settings', 'view') && (
+                      <Link to="/admin/settings" onClick={() => setUserMenuOpen(false)}>
+                        <Settings size={15} />
+                        ตั้งค่าระบบ
+                      </Link>
+                    )}
                     {isDemo && (
                       <Link to="/local-data" onClick={() => setUserMenuOpen(false)}>
                         <HardDrive size={15} />
@@ -557,7 +651,7 @@ export default function Layout() {
         )}
         <main id="main-content">
           {sectionTabs && (
-            <div className="section-subnav no-print" aria-label="หัวข้อย่อยในหมวด">
+            <nav className="section-subnav no-print" aria-label="หัวข้อย่อยในหมวด">
               {sectionTabs.map((tab) => (
                 <Link
                   key={tab.path}
@@ -568,7 +662,7 @@ export default function Layout() {
                   {tab.label}
                 </Link>
               ))}
-            </div>
+            </nav>
           )}
           <Suspense fallback={<LoadingSkeleton />}>
             <Outlet />
@@ -580,6 +674,97 @@ export default function Layout() {
           onOpenScanner={() => setScan(true)}
         />
         {scan && <Scanner onClose={closeScan} />}
+        {accountModalOpen && (
+          <Modal
+            title="บัญชีของฉัน"
+            onClose={() => setAccountModalOpen(false)}
+            busy={changingPass}
+            size="sm"
+          >
+            <div className="stack">
+              <dl className="definition-grid" style={{ gridTemplateColumns: '1fr' }}>
+                <div>
+                  <dt>ชื่อผู้ใช้งาน</dt>
+                  <dd>{user?.name || 'ผู้ใช้งานระบบ'}</dd>
+                </div>
+                <div>
+                  <dt>อีเมล</dt>
+                  <dd>{user?.email || '—'}</dd>
+                </div>
+                <div>
+                  <dt>สิทธิ์การเข้าถึง</dt>
+                  <dd>
+                    {grants.some((g) => g.module === '*' && g.action === 'manage')
+                      ? 'ผู้ดูแลระบบสูงสุด (สิทธิ์ทั้งหมด)'
+                      : `ได้รับสิทธิ์ ${new Set(grants.map((g) => g.module)).size} หมวดงาน`}
+                  </dd>
+                </div>
+              </dl>
+
+              {!isDemo && supabase ? (
+                <form className="stack" onSubmit={(e) => void handleChangePassword(e)}>
+                  <h3 className="form-section-title" style={{ marginTop: 4 }}>
+                    เปลี่ยนรหัสผ่าน
+                  </h3>
+                  <label>
+                    รหัสผ่านใหม่ (อย่างน้อย 8 ตัวอักษร)
+                    <div className="password-field">
+                      <input
+                        type={showAccountPass ? 'text' : 'password'}
+                        minLength={8}
+                        required
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        autoComplete="new-password"
+                      />
+                      <button
+                        type="button"
+                        className="icon-button"
+                        aria-label={showAccountPass ? 'ซ่อนรหัสผ่าน' : 'แสดงรหัสผ่าน'}
+                        onClick={() => setShowAccountPass((v) => !v)}
+                      >
+                        {showAccountPass ? <EyeOff size={16} /> : <Eye size={16} />}
+                      </button>
+                    </div>
+                  </label>
+                  <label>
+                    ยืนยันรหัสผ่านใหม่
+                    <input
+                      type={showAccountPass ? 'text' : 'password'}
+                      minLength={8}
+                      required
+                      value={confirmNewPassword}
+                      onChange={(e) => setConfirmNewPassword(e.target.value)}
+                      autoComplete="new-password"
+                    />
+                  </label>
+                  <div className="form-actions">
+                    <button
+                      type="button"
+                      disabled={changingPass}
+                      onClick={() => setAccountModalOpen(false)}
+                    >
+                      ปิด
+                    </button>
+                    <button type="submit" className="primary" disabled={changingPass}>
+                      {changingPass ? 'กำลังบันทึก…' : 'บันทึกรหัสผ่านใหม่'}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="form-actions">
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => setAccountModalOpen(false)}
+                  >
+                    ปิด
+                  </button>
+                </div>
+              )}
+            </div>
+          </Modal>
+        )}
         <footer className="app-footer">
           <span className="footer-brand">
             <img src={theme.logo} alt="" aria-hidden="true" className="footer-logo" />

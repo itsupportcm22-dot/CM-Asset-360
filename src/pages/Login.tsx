@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Navigate, useNavigate, useLocation } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Link, Navigate, useNavigate, useLocation } from 'react-router-dom';
 import { ArrowRight, Eye, EyeOff, Monitor, QrCode, Wrench } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '../app/auth';
@@ -26,6 +26,14 @@ export default function Login() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [forgotSent, setForgotSent] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const timer = setTimeout(() => setCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => clearTimeout(timer);
+  }, [cooldown]);
 
   const destination = safeReturnPath(location.state);
   if (user && !reset) return <Navigate to={destination} replace />;
@@ -43,10 +51,12 @@ export default function Login() {
         toast.success('เปลี่ยนรหัสผ่านแล้ว');
         navigate('/dashboard', { replace: true });
       } else if (forgot) {
-        const { error } = await supabase!.auth.resetPasswordForEmail(email, {
+        const { error } = await supabase!.auth.resetPasswordForEmail(email.trim(), {
           redirectTo: window.location.origin + '/reset-password',
         });
         if (error) throw new Error('ส่งอีเมลตั้งรหัสผ่านใหม่ไม่สำเร็จ');
+        setForgotSent(true);
+        setCooldown(60);
         toast.success('หากมีบัญชีนี้ในระบบ ระบบจะส่งลิงก์ตั้งรหัสผ่านใหม่ให้ทางอีเมล');
       } else {
         await login(email, password);
@@ -143,6 +153,11 @@ export default function Login() {
             ทดลองบนเครื่อง · เริ่มด้วยข้อมูลตัวอย่าง ข้อมูลและไฟล์แนบจะบันทึกในเบราว์เซอร์นี้
           </p>
         )}
+        {forgot && forgotSent && (
+          <p className="notice" role="status">
+            ส่งคำขอตั้งรหัสผ่านใหม่ไปยัง <strong>{email}</strong> แล้ว กรุณาตรวจสอบกล่องจดหมายหรืออีเมลขยะ (Spam)
+          </p>
+        )}
         <form onSubmit={submit}>
           {!isDemo && !reset && (
             <label>
@@ -192,7 +207,10 @@ export default function Login() {
               />
             </label>
           )}
-          <button className="primary" disabled={busy || !!configurationError}>
+          <button
+            className="primary"
+            disabled={busy || !!configurationError || (forgot && cooldown > 0)}
+          >
             {busy
               ? 'กรุณารอสักครู่…'
               : isDemo
@@ -200,15 +218,29 @@ export default function Login() {
                 : reset
                   ? 'เปลี่ยนรหัสผ่าน'
                   : forgot
-                    ? 'ส่งลิงก์ตั้งรหัสผ่านใหม่'
+                    ? cooldown > 0
+                      ? `ส่งลิงก์อีกครั้งได้ใน ${cooldown} วินาที`
+                      : 'ส่งลิงก์ตั้งรหัสผ่านใหม่'
                     : 'เข้าสู่ระบบ'}
             <ArrowRight size={17} className="m-arrow" />
           </button>
         </form>
         {!isDemo && !reset && (
-          <button className="text-button" type="button" onClick={() => setForgot(!forgot)}>
+          <button
+            className="text-button"
+            type="button"
+            onClick={() => {
+              setForgot(!forgot);
+              setForgotSent(false);
+            }}
+          >
             {forgot ? 'กลับไปเข้าสู่ระบบ' : 'ลืมรหัสผ่าน?'}
           </button>
+        )}
+        {reset && (
+          <Link className="text-button" to="/login">
+            กลับไปหน้าเข้าสู่ระบบ
+          </Link>
         )}
         <small>ระบบภายในองค์กร · สำหรับผู้ได้รับสิทธิ์เท่านั้น</small>
       </section>

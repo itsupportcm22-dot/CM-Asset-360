@@ -51,9 +51,11 @@ export function parseChecklistEntries(
 export function PMChecklist({
   order,
   canEdit,
+  onDirtyChange,
 }: {
   order: Row;
   canEdit: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const qc = useQueryClient();
   const initialEntries = useMemo(
@@ -71,6 +73,11 @@ export function PMChecklist({
     () => JSON.stringify(entries) !== JSON.stringify(initialEntries),
     [entries, initialEntries],
   );
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    return () => onDirtyChange?.(false);
+  }, [isDirty, onDirtyChange]);
 
   if (!entries.length) return null;
 

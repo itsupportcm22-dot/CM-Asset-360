@@ -26,12 +26,14 @@ import { isDemo } from '../lib/supabase';
 import { useAuth } from '../app/auth';
 import { can, friendlyError } from '../lib/permissions';
 import {
+  ConfirmDialog,
   EmptyState,
   ErrorState,
   LoadingSkeleton,
   MetricCard,
   Modal,
   PageHeader,
+  SearchInput,
   StatusBadge,
 } from '../components/ui';
 import {
@@ -134,7 +136,11 @@ export default function LanDiscovery() {
   const [filterMode, setFilterMode] = useState<'all' | 'new' | 'matched' | 'ignored'>('all');
   const [categoryFilter, setCategoryFilter] = useState<DiscoveryCategoryFilter>('all');
   const [search, setSearch] = useState('');
+  const [page, setPage] = useState(0);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkImportConfirm, setBulkImportConfirm] = useState<DiscoveredDevice[] | null>(null);
+  const [bulkIncludeSoftware, setBulkIncludeSoftware] = useState(true);
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
   const [inspecting, setInspecting] = useState<DiscoveredDevice | null>(null);
   const [syncSoftware, setSyncSoftware] = useState(true);
   const [targetCategoryId, setTargetCategoryId] = useState('');
@@ -576,21 +582,67 @@ export default function LanDiscovery() {
     }
   }
 
-  async function bulkImportSelected(targets: DiscoveredDevice[]) {
+  async function bulkImportSelected(targets: DiscoveredDevice[], includeSoftware = false) {
     if (!targets.length) return;
     setBulkBusy(true);
+    setBulkProgress({ done: 0, total: targets.length });
     let okCount = 0;
     try {
-      for (const dev of targets) {
-        const ok = await importAsNewAsset(dev, false, { silent: true, skipInvalidate: true });
+      for (let i = 0; i < targets.length; i++) {
+        const ok = await importAsNewAsset(targets[i], includeSoftware, {
+          silent: true,
+          skipInvalidate: true,
+        });
         if (ok) okCount++;
+        setBulkProgress({ done: i + 1, total: targets.length });
       }
       await invalidateModule(qc, 'assets');
       await invalidateModule(qc, 'discovered_devices');
+      if (includeSoftware) await invalidateModule(qc, 'software_installations');
       if (okCount > 0) {
         toast.success(`ลงทะเบียนทรัพย์สินใหม่เรียบร้อยแล้ว ${okCount} รายการ`);
       }
     } finally {
+      setBulkProgress(null);
+      setBulkBusy(false);
+    }
+  }
+
+  async function bulkUpdateChanged(
+    targets: { device: DiscoveredDevice; asset: Row }[],
+  ) {
+    if (!targets.length) return;
+    setBulkBusy(true);
+    setBulkProgress({ done: 0, total: targets.length });
+    let okCount = 0;
+    let failCount = 0;
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        const { device, asset } = targets[i];
+        try {
+          await save('assets', buildAssetPatchFromDevice(device), asset.id);
+          if (device.id) {
+            await save(
+              'discovered_devices',
+              { status: 'Updated', matched_asset_id: asset.id },
+              device.id,
+            );
+          }
+          okCount++;
+        } catch {
+          failCount++;
+        }
+        setBulkProgress({ done: i + 1, total: targets.length });
+      }
+      await invalidateModule(qc, 'assets');
+      await invalidateModule(qc, 'discovered_devices');
+      if (failCount === 0) {
+        toast.success(`อัปเดตสเปกทรัพย์สินเดิมแล้ว ${okCount} รายการ`);
+      } else {
+        toast.warning(`อัปเดตสำเร็จ ${okCount} รายการ · ไม่สำเร็จ ${failCount} รายการ`);
+      }
+    } finally {
+      setBulkProgress(null);
       setBulkBusy(false);
     }
   }
@@ -688,10 +740,24 @@ export default function LanDiscovery() {
       .sort((a, b) => compareDiscoveredDevices(a.device, b.device));
   }, [statusFiltered, categoryFilter, search]);
 
-  const groupedVisible = useMemo(() => {
+  const matchedChangedVisible = useMemo(
+    () =>
+      visible
+        .filter((e) => e.match && e.changes.length > 0 && e.device.status !== 'Ignored')
+        .map((e) => ({ device: e.device, asset: e.match!.asset })),
+    [visible],
+  );
+  const DISCOVERY_PAGE_SIZE = 50;
+  const totalPages = Math.max(1, Math.ceil(visible.length / DISCOVERY_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages - 1);
+  const pageVisible = useMemo(
+    () => visible.slice(safePage * DISCOVERY_PAGE_SIZE, (safePage + 1) * DISCOVERY_PAGE_SIZE),
+    [visible, safePage],
+  );
+  const pageGroupedVisible = useMemo(() => {
     if (categoryFilter !== 'all') return [];
-    const byCat = new Map<DiscoveryCategory, typeof visible>();
-    for (const item of visible) {
+    const byCat = new Map<DiscoveryCategory, typeof pageVisible>();
+    for (const item of pageVisible) {
       const bucket = byCat.get(item.category) ?? [];
       bucket.push(item);
       byCat.set(item.category, bucket);
@@ -700,7 +766,7 @@ export default function LanDiscovery() {
       ...meta,
       items: byCat.get(meta.key) ?? [],
     })).filter((g) => g.items.length > 0);
-  }, [visible, categoryFilter]);
+  }, [pageVisible, categoryFilter]);
 
   const selectableVisible = useMemo(
     () => visible.filter((e) => e.device.id && !e.match && e.device.status !== 'Ignored'),
@@ -774,10 +840,16 @@ export default function LanDiscovery() {
       toast.error(e instanceof Error ? e.message : 'สร้างไฟล์ไม่สำเร็จ');
     }
   }
-  const copyText = async (text: string) => {
+  const copyText = async (text: string, needsToken = false) => {
+    if (needsToken && !agentToken.trim()) {
+      toast.warning(
+        'ยังไม่ได้กรอก AGENT_INGEST_TOKEN — คัดลอกคำสั่งพร้อมค่าตัวอย่างแล้ว กรุณาแทนที่ YOUR_AGENT_INGEST_TOKEN ก่อนรัน',
+      );
+    }
     const ok = await safeCopyText(text);
-    if (ok) toast.success('คัดลอกคำสั่งแล้ว');
-    else toast.error('ไม่สามารถคัดลอกคำสั่งได้');
+    if (ok) {
+      if (!needsToken || agentToken.trim()) toast.success('คัดลอกคำสั่งแล้ว');
+    } else toast.error('ไม่สามารถคัดลอกคำสั่งได้');
   };
 
   const inspectingItem = inspecting
@@ -789,7 +861,7 @@ export default function LanDiscovery() {
       <PageHeader
         title="สแกนเครือข่าย LAN & รับข้อมูลเครื่อง"
         description="ค้นหาคอมพิวเตอร์และอุปกรณ์ในวง LAN อัตโนมัติ จับคู่กับทรัพย์สินเดิมด้วย Serial / MAC / Hostname และบันทึกเข้าทะเบียนอย่างปลอดภัย"
-        breadcrumbs={[{ label: 'จัดการไอที' }, { label: 'สแกนเครือข่าย LAN' }]}
+        breadcrumbs={[{ label: 'ไอทีและเครือข่าย' }, { label: 'สแกนเครือข่าย LAN' }]}
       >
         <button
           type="button"
@@ -1038,13 +1110,13 @@ export default function LanDiscovery() {
               })}
             </div>
 
-            {canWrite && (
+            {canWrite && filterMode !== 'matched' && filterMode !== 'ignored' && (
               <div
                 className="table-toolbar"
                 style={{
                   flexWrap: 'wrap',
                   borderBottom: '1px solid var(--border)',
-                  background: 'var(--bg-subtle, rgba(148, 163, 184, 0.06))',
+                  background: 'var(--soft-bg)',
                   gap: 10,
                 }}
               >
@@ -1053,7 +1125,7 @@ export default function LanDiscovery() {
                 </span>
                 <select
                   aria-label="หมวดหมู่ปลายทางเมื่อลงทะเบียน"
-                  style={{ width: 205 }}
+                  className="toolbar-select"
                   value={targetCategoryId}
                   onChange={(e) => setTargetCategoryId(e.target.value)}
                 >
@@ -1066,7 +1138,7 @@ export default function LanDiscovery() {
                 </select>
                 <select
                   aria-label="สาขาปลายทางเมื่อลงทะเบียน"
-                  style={{ width: 190 }}
+                  className="toolbar-select"
                   value={targetSiteId}
                   onChange={(e) => {
                     const nextSite = e.target.value;
@@ -1086,7 +1158,7 @@ export default function LanDiscovery() {
                 </select>
                 <select
                   aria-label="แผนกปลายทางเมื่อลงทะเบียน"
-                  style={{ width: 210 }}
+                  className="toolbar-select"
                   value={targetDeptId}
                   onChange={(e) => {
                     const nextDeptId = e.target.value;
@@ -1120,21 +1192,23 @@ export default function LanDiscovery() {
             )}
 
             <div className="table-toolbar" style={{ flexWrap: 'wrap' }}>
-              <div className="search-input">
-                <input
-                  aria-label="ค้นหาอุปกรณ์ที่สแกนพบ"
-                  placeholder="ค้นหา Hostname, IP, MAC, Serial, ยี่ห้อ, ประเภท…"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                />
-              </div>
+              <SearchInput
+                ariaLabel="ค้นหาอุปกรณ์ที่สแกนพบ"
+                placeholder="ค้นหาชื่อเครื่อง, IP, MAC, Serial, ยี่ห้อ, ประเภท…"
+                value={search}
+                onChange={(val) => {
+                  setSearch(val);
+                  setPage(0);
+                }}
+              />
               <select
                 aria-label="กรองสถานะผลสแกน"
-                style={{ width: 220 }}
+                className="toolbar-select"
                 value={filterMode}
                 onChange={(e) => {
                   setFilterMode(e.target.value as 'all' | 'new' | 'matched' | 'ignored');
                   setSelectedIds([]);
+                  setPage(0);
                 }}
               >
                 <option value="all">ทั้งหมดที่ใช้งาน ({counts.total - counts.ignoredCount})</option>
@@ -1142,6 +1216,18 @@ export default function LanDiscovery() {
                 <option value="matched">จับคู่ทรัพย์สินเดิมแล้ว ({counts.matchedCount})</option>
                 <option value="ignored">รายการที่ละเว้น ({counts.ignoredCount})</option>
               </select>
+              {matchedChangedVisible.length > 0 && canWrite && (
+                <button
+                  type="button"
+                  disabled={anyBusy}
+                  onClick={() => void bulkUpdateChanged(matchedChangedVisible)}
+                >
+                  <CheckCircle2 size={15} />
+                  {bulkBusy && bulkProgress
+                    ? `กำลังอัปเดต (${bulkProgress.done}/${bulkProgress.total})…`
+                    : `อัปเดตเครื่องที่สเปกเปลี่ยน (${matchedChangedVisible.length})`}
+                </button>
+              )}
               {visibleSelectedItems.length > 0 && canWrite && (
                 <>
                   <button
@@ -1149,12 +1235,12 @@ export default function LanDiscovery() {
                     className="primary"
                     disabled={anyBusy}
                     onClick={() =>
-                      void bulkImportSelected(visibleSelectedItems.map((e) => e.device))
+                      setBulkImportConfirm(visibleSelectedItems.map((e) => e.device))
                     }
                   >
                     <Plus size={15} />
-                    {bulkBusy
-                      ? 'กำลังลงทะเบียน…'
+                    {bulkBusy && bulkProgress
+                      ? `กำลังลงทะเบียน (${bulkProgress.done}/${bulkProgress.total})…`
                       : `ลงทะเบียนเครื่องใหม่ที่เลือก (${visibleSelectedItems.length})`}
                   </button>
                   <button
@@ -1183,16 +1269,18 @@ export default function LanDiscovery() {
                     : "ยังไม่มีรายการในกล่องตรวจสอบ กด 'เริ่มสแกนวง LAN', 'สแกนสเปกเครื่องนี้' หรือนำเข้าไฟล์ JSON จาก PowerShell Agent"
                 }
               >
-                {(categoryFilter !== 'all' || search.trim() !== '') && (
+                {(categoryFilter !== 'all' || search.trim() !== '' || filterMode !== 'all') && (
                   <button
                     type="button"
                     onClick={() => {
                       setCategoryFilter('all');
+                      setFilterMode('all');
                       setSearch('');
                       setSelectedIds([]);
+                      setPage(0);
                     }}
                   >
-                    แสดงอุปกรณ์ทุกหมวดหมู่
+                    ล้างตัวกรองทั้งหมด
                   </button>
                 )}
               </EmptyState>
@@ -1374,7 +1462,7 @@ export default function LanDiscovery() {
                       };
 
                       if (categoryFilter === 'all') {
-                        return groupedVisible.map((group) => (
+                        return pageGroupedVisible.map((group) => (
                           <Fragment key={group.key}>
                             <tr className="discovery-group-row">
                               <td colSpan={6}>
@@ -1391,6 +1479,7 @@ export default function LanDiscovery() {
                                     onClick={() => {
                                       setCategoryFilter(group.key);
                                       setSelectedIds([]);
+                                      setPage(0);
                                     }}
                                   >
                                     ดูเฉพาะหมวดนี้
@@ -1403,11 +1492,37 @@ export default function LanDiscovery() {
                         ));
                       }
 
-                      return visible.map(renderDeviceRow);
+                      return pageVisible.map(renderDeviceRow);
                     })()}
                   </tbody>
                 </table>
               </div>
+            )}
+            {visible.length > DISCOVERY_PAGE_SIZE && (
+              <footer className="pagination">
+                <span>
+                  หน้า {safePage + 1} จาก {totalPages} · แสดง{' '}
+                  {(safePage * DISCOVERY_PAGE_SIZE + 1).toLocaleString('th-TH')}–
+                  {Math.min((safePage + 1) * DISCOVERY_PAGE_SIZE, visible.length).toLocaleString('th-TH')}{' '}
+                  จาก {visible.length.toLocaleString('th-TH')} อุปกรณ์
+                </span>
+                <div className="actions">
+                  <button
+                    type="button"
+                    disabled={safePage === 0}
+                    onClick={() => setPage(Math.max(0, safePage - 1))}
+                  >
+                    ก่อนหน้า
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safePage + 1 >= totalPages}
+                    onClick={() => setPage(Math.min(totalPages - 1, safePage + 1))}
+                  >
+                    ถัดไป
+                  </button>
+                </div>
+              </footer>
             )}
           </section>
         </>
@@ -1493,7 +1608,7 @@ export default function LanDiscovery() {
               </div>
             </div>
             <small className="muted" style={{ display: 'block', marginTop: 8 }}>
-              • <strong>Windows (.cmd)</strong>: ดับเบิลคลิกได้ทันทีไม่ต้องใช้สิทธิ์ Admin และไม่ต้องก็อปไฟล์ <code>.ps1</code> ตามไป ·{' '}
+              • <strong>Windows (.cmd)</strong>: ดับเบิลคลิกได้ทันทีไม่ต้องใช้สิทธิ์ Admin และไม่ต้องคัดลอกไฟล์ <code>.ps1</code> ตามไป ·{' '}
               <strong>Linux / Ubuntu (.sh)</strong>: รองรับ Ubuntu/Debian/RHEL/Fedora คลิกขวา Properties → Allow executing (หรือรัน{' '}
               <code>chmod +x CM-Asset-360-Send-Specs.sh &amp;&amp; ./CM-Asset-360-Send-Specs.sh</code>) ·{' '}
               <strong>ส่งอัตโนมัติทุก 1 ชม.</strong>: คลิกขวา Run as administrator ครั้งเดียว
@@ -1502,7 +1617,7 @@ export default function LanDiscovery() {
 
           <div className="agent-cards">
             <article className="agent-card">
-              <h3>1. ส่งเข้า Supabase Cloud (คำสั่งเดียวไม่ต้องก็อปไฟล์ / AD GPO)</h3>
+              <h3>1. ส่งเข้า Supabase Cloud (คำสั่งเดียวไม่ต้องคัดลอกไฟล์ / AD GPO)</h3>
               <p className="muted">
                 ยิง HTTPS ขาออกเข้า <code>{cloudEndpoint}</code> โดยตรง ใช้ได้ทั้งในออฟฟิศ ต่างสาขา และ Notebook WFH
               </p>
@@ -1511,10 +1626,10 @@ export default function LanDiscovery() {
               </p>
               <pre>{cloudOneLineCmd}</pre>
               <div className="actions" style={{ flexWrap: 'wrap', marginBottom: 10 }}>
-                <button type="button" onClick={() => void copyText(cloudOneLineCmd)}>
+                <button type="button" onClick={() => void copyText(cloudOneLineCmd, true)}>
                   <Copy size={14} /> คัดลอกคำสั่งเดียว (ไม่ต้องโหลดไฟล์)
                 </button>
-                <button type="button" onClick={() => void copyText(cloudSingleCmd)}>
+                <button type="button" onClick={() => void copyText(cloudSingleCmd, true)}>
                   <Copy size={14} /> คัดลอกคำสั่งแบบมีไฟล์ .ps1 แล้ว
                 </button>
               </div>
@@ -1522,7 +1637,7 @@ export default function LanDiscovery() {
                 <strong>วางใน Windows AD GPO (Logon / Startup Script):</strong>
               </p>
               <pre>{cloudGpoCmd}</pre>
-              <button type="button" onClick={() => void copyText(cloudGpoCmd)}>
+              <button type="button" onClick={() => void copyText(cloudGpoCmd, true)}>
                 <Copy size={14} /> คัดลอกคำสั่ง GPO
               </button>
             </article>
@@ -1533,7 +1648,7 @@ export default function LanDiscovery() {
                 วางไฟล์ <code>collect-windows-asset.ps1</code> ไว้ที่ <code>C:\IT\collect-windows-asset.ps1</code> แล้วรันคำสั่งนี้ด้วยสิทธิ์ Administrator (หรือแจกผ่าน GPO)
               </p>
               <pre>{cloudTaskCmd}</pre>
-              <button type="button" onClick={() => void copyText(cloudTaskCmd)}>
+              <button type="button" onClick={() => void copyText(cloudTaskCmd, true)}>
                 <Copy size={14} /> คัดลอกคำสั่งสร้าง Scheduled Task
               </button>
             </article>
@@ -1544,7 +1659,7 @@ export default function LanDiscovery() {
                 สำหรับองค์กรที่ใช้ Windows Domain (รันด้วยสิทธิ์ Domain Admin — รองรับทั้ง WinRM และ WMI/DCOM)
               </p>
               <pre>{cloudAdCmd}</pre>
-              <button type="button" onClick={() => void copyText(cloudAdCmd)}>
+              <button type="button" onClick={() => void copyText(cloudAdCmd, true)}>
                 <Copy size={14} /> คัดลอกคำสั่งกวาด AD ขึ้น Cloud
               </button>
             </article>
@@ -1589,21 +1704,22 @@ export default function LanDiscovery() {
           title={`ข้อมูลเครื่อง · ${inspectingItem.device.hostname || inspectingItem.device.ip_address}`}
           onClose={() => setInspecting(null)}
           busy={anyBusy}
+          size="lg"
         >
           <dl className="definition-grid">
-            <div><dt>Hostname</dt><dd>{inspectingItem.device.hostname || '—'}</dd></div>
-            <div><dt>IP Address</dt><dd>{inspectingItem.device.ip_address || '—'}</dd></div>
-            <div><dt>MAC Address</dt><dd>{inspectingItem.device.mac_address || '—'}</dd></div>
-            <div><dt>Serial Number</dt><dd>{inspectingItem.device.serial_number || '—'}</dd></div>
+            <div><dt>ชื่อเครื่อง (Hostname)</dt><dd>{inspectingItem.device.hostname || '—'}</dd></div>
+            <div><dt>ที่อยู่ IP</dt><dd>{inspectingItem.device.ip_address || '—'}</dd></div>
+            <div><dt>ที่อยู่ MAC</dt><dd>{inspectingItem.device.mac_address || '—'}</dd></div>
+            <div><dt>หมายเลขเครื่อง (S/N)</dt><dd>{inspectingItem.device.serial_number || '—'}</dd></div>
             <div><dt>ผู้ผลิต / รุ่น</dt><dd>{[inspectingItem.device.manufacturer, inspectingItem.device.model].filter(Boolean).join(' ') || '—'}</dd></div>
             <div><dt>ประเภทอุปกรณ์</dt><dd>{t(inspectingItem.device.it_type || 'Other')}</dd></div>
             <div><dt>ระบบปฏิบัติการ</dt><dd>{[inspectingItem.device.operating_system, inspectingItem.device.os_version].filter(Boolean).join(' · ') || '—'}</dd></div>
-            <div><dt>CPU</dt><dd>{inspectingItem.device.cpu || '—'}</dd></div>
-            <div><dt>RAM</dt><dd>{inspectingItem.device.ram || '—'}</dd></div>
+            <div><dt>หน่วยประมวลผล (CPU)</dt><dd>{inspectingItem.device.cpu || '—'}</dd></div>
+            <div><dt>หน่วยความจำ (RAM)</dt><dd>{inspectingItem.device.ram || '—'}</dd></div>
             <div><dt>พื้นที่จัดเก็บข้อมูล</dt><dd>{inspectingItem.device.storage || '—'}</dd></div>
-            <div><dt>GPU</dt><dd>{inspectingItem.device.gpu || '—'}</dd></div>
+            <div><dt>การ์ดจอ (GPU)</dt><dd>{inspectingItem.device.gpu || '—'}</dd></div>
             <div><dt>โดเมน / ผู้ใช้ล่าสุด</dt><dd>{[inspectingItem.device.domain, inspectingItem.device.logged_in_user].filter(Boolean).join(' · ') || '—'}</dd></div>
-            <div><dt>Antivirus</dt><dd>{inspectingItem.device.antivirus || '—'}</dd></div>
+            <div><dt>โปรแกรมป้องกันไวรัส</dt><dd>{inspectingItem.device.antivirus || '—'}</dd></div>
             <div><dt>พอร์ตที่เปิดอยู่</dt><dd>{inspectingItem.device.open_ports || '—'}</dd></div>
           </dl>
 
@@ -1763,6 +1879,30 @@ export default function LanDiscovery() {
             )}
           </div>
         </Modal>
+      )}
+      {bulkImportConfirm && (
+        <ConfirmDialog
+          title={`ยืนยันลงทะเบียนเครื่องใหม่ ${bulkImportConfirm.length} รายการ?`}
+          message="ระบบจะสร้างรายการทรัพย์สินใหม่ในทะเบียนตามหมวดหมู่ สาขา และแผนกปลายทางที่เลือกไว้"
+          tone="primary"
+          confirmLabel={`ลงทะเบียน ${bulkImportConfirm.length} รายการ`}
+          busy={bulkBusy}
+          onClose={() => setBulkImportConfirm(null)}
+          onConfirm={() => {
+            const targets = bulkImportConfirm;
+            setBulkImportConfirm(null);
+            void bulkImportSelected(targets, bulkIncludeSoftware);
+          }}
+        >
+          <label className="check-row" style={{ marginTop: 8 }}>
+            <input
+              type="checkbox"
+              checked={bulkIncludeSoftware}
+              onChange={(e) => setBulkIncludeSoftware(e.target.checked)}
+            />
+            ซิงก์รายชื่อซอฟต์แวร์ที่ติดตั้งเข้าสู่ทะเบียนซอฟต์แวร์ด้วย (อาจใช้เวลาเพิ่มขึ้นเล็กน้อย)
+          </label>
+        </ConfirmDialog>
       )}
     </>
   );

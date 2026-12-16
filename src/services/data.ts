@@ -39,6 +39,10 @@ function sanitizePostgrestSearch(input: string): string {
   return input.replace(/[,()%*\\"]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+function localDateOffset(days: number) {
+  return format(addDays(new Date(), days), 'yyyy-MM-dd');
+}
+
 export async function list(key: string, options: ListOptions = {}) {
   const {
     search = '',
@@ -105,6 +109,25 @@ export async function list(key: string, options: ListOptions = {}) {
     if (filters.__it) rows = rows.filter((r) => r.it_type);
     if (filters.__low_stock)
       rows = rows.filter((r) => Number(r.quantity) <= Number(r.minimum_quantity));
+    if (filters.__open === 'true') {
+      if (key === 'maintenance_requests')
+        rows = rows.filter((r) => !['Resolved', 'Closed', 'Cancelled'].includes(String(r.status)));
+      else if (key === 'work_orders')
+        rows = rows.filter(
+          (r) => !['Completed', 'Verified', 'Closed', 'Cancelled'].includes(String(r.status)),
+        );
+    }
+    if (filters.__overdue === 'true' && key === 'pm_plans') {
+      rows = rows.filter((r) => Boolean(r.active) && Boolean(r.next_maintenance) && String(r.next_maintenance) < today);
+    }
+    if (filters.__expiring && key === 'software_licenses') {
+      const days = Math.max(1, Number(filters.__expiring) || 30);
+      const through = localDateOffset(days);
+      rows = rows.filter((r) => {
+        const exp = String(r.expiration_date ?? '');
+        return Boolean(exp) && exp >= today && exp <= through;
+      });
+    }
     if (search) {
       const needle = search.toLowerCase();
       rows = rows.filter((row) =>
@@ -145,6 +168,18 @@ export async function list(key: string, options: ListOptions = {}) {
   else if (filters.__warranty) {
     q = q.gte(warrantyField, today);
     if (filters.__warranty !== 'active') q = q.lte(warrantyField, warrantyThrough);
+  }
+  if (filters.__open === 'true') {
+    if (key === 'maintenance_requests') q = q.not('status', 'in', '("Resolved","Closed","Cancelled")');
+    else if (key === 'work_orders')
+      q = q.not('status', 'in', '("Completed","Verified","Closed","Cancelled")');
+  }
+  if (filters.__overdue === 'true' && key === 'pm_plans') {
+    q = q.eq('active', true).lt('next_maintenance', today);
+  }
+  if (filters.__expiring && key === 'software_licenses') {
+    const days = Math.max(1, Number(filters.__expiring) || 30);
+    q = q.gte('expiration_date', today).lte('expiration_date', localDateOffset(days));
   }
   if (from) q = q.gte('created_at', dateBoundaryIso(from, false));
   if (to) q = q.lte('created_at', dateBoundaryIso(to, true));

@@ -17,9 +17,9 @@ export const DISCOVERY_CATEGORY_META: ReadonlyArray<{
   subtitle: string;
 }> = [
   { key: 'computer', label: 'คอมพิวเตอร์', subtitle: 'Desktop / Laptop / Server' },
-  { key: 'printer', label: 'ปริ้นเตอร์', subtitle: 'เครื่องพิมพ์ / Print Server' },
+  { key: 'printer', label: 'เครื่องพิมพ์', subtitle: 'เครื่องพิมพ์ / Print Server' },
   { key: 'network', label: 'อุปกรณ์เครือข่าย', subtitle: 'Switch / Router / Access Point' },
-  { key: 'other', label: 'อุปกรณ์ต่อพ่วงอื่น', subtitle: 'UPS / อุปกรณ์ต่อพ่วงและอื่นๆ' },
+  { key: 'other', label: 'อุปกรณ์ต่อพ่วงอื่น', subtitle: 'UPS / อุปกรณ์ต่อพ่วงและอื่น ๆ' },
 ];
 
 const COMPUTER_TYPE_SET = new Set(['desktop', 'laptop', 'server']);

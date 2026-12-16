@@ -1,11 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { Building2, FolderTree, Wrench, Database, ArrowRight, Printer } from 'lucide-react';
+import { Building2, FolderTree, Wrench, Database, ArrowRight, Printer, Download, X } from 'lucide-react';
 import { modules, byKey, masterKeys } from '../lib/modules';
 import { masterDataSections, reportGroupOrder } from '../lib/navigation';
 import { all, getMany, list } from '../services/data';
 import { useLabels } from '../services/labels';
-import { PageHeader, ErrorState, LoadingSkeleton, EmptyState, StatusBadge } from '../components/ui';
+import {
+  PageHeader,
+  ErrorState,
+  LoadingSkeleton,
+  EmptyState,
+  StatusBadge,
+  SearchInput,
+} from '../components/ui';
 import { QRLabel, type LabelSize } from '../components/QRLabel';
 import { PrintListModal } from '../components/PrintDocuments';
 import { useSystemSettings } from '../services/settings';
@@ -14,16 +21,17 @@ import { can, friendlyError } from '../lib/permissions';
 import { useAuth } from '../app/auth';
 import { toast } from 'sonner';
 import { Link, useSearchParams } from 'react-router-dom';
-import { displayValue, fieldLabel } from '../lib/locale';
+import { displayValue, fieldLabel, t } from '../lib/locale';
 import type { Row } from '../types/domain';
 
 const MAX_QR_BULK_SELECT = 500;
 
 export function Reports() {
   const { grants } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
   const available = modules.filter(
     (m) =>
-      can(grants, m.key, 'export') && !masterKeys.includes(m.key) && m.group !== 'Administration',
+      can(grants, m.key, 'view') && !masterKeys.includes(m.key) && m.group !== 'Administration',
   );
   const availableMap = Object.fromEntries(available.map((m) => [m.key, m]));
   const groupedReports = reportGroupOrder
@@ -35,12 +43,17 @@ export function Reports() {
   const coveredKeys = new Set(reportGroupOrder.flatMap((g) => g.keys));
   const extraReports = available.filter((m) => !coveredKeys.has(m.key));
   const firstReportKey = groupedReports[0]?.items[0]?.key ?? extraReports[0]?.key ?? '';
-  const [key, setKey] = useState(firstReportKey);
+  const paramReport = searchParams.get('report') ?? '';
+  const [key, setKey] = useState(() =>
+    paramReport && availableMap[paramReport] ? paramReport : firstReportKey,
+  );
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [siteFilter, setSiteFilter] = useState('');
   const [deptFilter, setDeptFilter] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [priorityFilter, setPriorityFilter] = useState('');
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [busy, setBusy] = useState(false);
@@ -59,6 +72,9 @@ export function Reports() {
   const hasSiteField = Boolean(activeModule?.fields.some((f) => f.key === 'site_id'));
   const hasDeptField = Boolean(activeModule?.fields.some((f) => f.key === 'department_id'));
   const hasCategoryField = Boolean(activeModule?.fields.some((f) => f.key === 'category_id'));
+  const statusField = activeModule?.fields.find((f) => f.key === 'status' && f.options?.length);
+  const priorityField = activeModule?.fields.find((f) => f.key === 'priority' && f.options?.length);
+  const dateRangeInvalid = Boolean(from && to && from > to);
 
   const refLists = useQuery({
     queryKey: ['report-filter-refs'],
@@ -84,8 +100,21 @@ export function Reports() {
     if (hasSiteField && siteFilter) f.site_id = siteFilter;
     if (hasDeptField && deptFilter) f.department_id = deptFilter;
     if (hasCategoryField && categoryFilter) f.category_id = categoryFilter;
+    if (statusField && statusFilter) f.status = statusFilter;
+    if (priorityField && priorityFilter) f.priority = priorityFilter;
     return f;
-  }, [hasSiteField, hasDeptField, hasCategoryField, siteFilter, deptFilter, categoryFilter]);
+  }, [
+    hasSiteField,
+    hasDeptField,
+    hasCategoryField,
+    statusField,
+    priorityField,
+    siteFilter,
+    deptFilter,
+    categoryFilter,
+    statusFilter,
+    priorityFilter,
+  ]);
 
   const filterSummary = useMemo(() => {
     const parts: string[] = [];
@@ -103,13 +132,15 @@ export function Reports() {
       const name = refLists.data?.categories.find((c) => c.id === activeFilters.category_id)?.name;
       if (name) parts.push(`หมวดหมู่: ${String(name)}`);
     }
+    if (activeFilters.status) parts.push(`สถานะ: ${t(activeFilters.status)}`);
+    if (activeFilters.priority) parts.push(`ความเร่งด่วน: ${t(activeFilters.priority)}`);
     if (debouncedSearch.trim()) parts.push(`คำค้น: "${debouncedSearch.trim()}"`);
     return parts;
   }, [from, to, activeFilters, refLists.data, debouncedSearch]);
 
   const query = useQuery({
     queryKey: ['report', key, from, to, debouncedSearch, activeFilters],
-    enabled: Boolean(activeModule),
+    enabled: Boolean(activeModule) && !dateRangeInvalid,
     placeholderData: keepPreviousData,
     queryFn: () =>
       list(key, { from, to, search: debouncedSearch, filters: activeFilters, size: 100 }),
@@ -132,31 +163,77 @@ export function Reports() {
         <PageHeader
           title="ศูนย์รายงาน"
           description="กรอง ตรวจสอบ และส่งออกข้อมูลการปฏิบัติงาน"
-          breadcrumbs={[{ label: 'ข้อมูลและรายงาน' }, { label: 'รายงาน' }]}
+          breadcrumbs={[{ label: 'รายงานและแจ้งเตือน' }, { label: 'รายงาน' }]}
         />
-        <EmptyState text="คุณยังไม่มีสิทธิ์ส่งออกรายงานในหมวดงานใด" />
+        <EmptyState text="คุณยังไม่มีสิทธิ์เข้าถึงรายงานในหมวดงานใด" />
       </>
     );
   }
+
+  const hasFilters = Boolean(
+    from || to || search || siteFilter || deptFilter || categoryFilter || statusFilter || priorityFilter,
+  );
+  const canExportActive = Boolean(activeModule && can(grants, activeModule.key, 'export'));
+  const hasResultRows = Boolean(query.data?.rows.length) && !dateRangeInvalid;
 
   return (
     <>
       <PageHeader
         title="ศูนย์รายงาน"
         description="กรอง ตรวจสอบ และส่งออกข้อมูลการปฏิบัติงาน"
-        breadcrumbs={[{ label: 'ข้อมูลและรายงาน' }, { label: 'รายงาน' }]}
-      />
+        breadcrumbs={[{ label: 'รายงานและแจ้งเตือน' }, { label: 'รายงาน' }]}
+      >
+        <button
+          type="button"
+          disabled={!activeModule || busy || !hasResultRows}
+          onClick={() => setPrintOpen(true)}
+        >
+          <Printer size={15} />
+          พิมพ์ / PDF
+        </button>
+        {canExportActive && (
+          <button
+            type="button"
+            className="primary"
+            disabled={!activeModule || busy || !hasResultRows}
+            onClick={async () => {
+              if (!activeModule) return;
+              setBusy(true);
+              try {
+                await exportRows(activeModule, {
+                  from,
+                  to,
+                  search: debouncedSearch,
+                  filters: activeFilters,
+                });
+                toast.success('ดาวน์โหลดไฟล์ส่งออกแล้ว');
+              } catch (e) {
+                toast.error(friendlyError(e));
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            <Download size={15} />
+            {busy ? 'กำลังส่งออก…' : 'ส่งออก Excel ตามตัวกรอง'}
+          </button>
+        )}
+      </PageHeader>
       <section className="panel padded">
-        <div className="filters">
+        <div className="filters import-module-bar">
           <label>
             รายงาน
             <select
               value={key}
               onChange={(e) => {
-                setKey(e.target.value);
+                const nextKey = e.target.value;
+                setKey(nextKey);
                 setSiteFilter('');
                 setDeptFilter('');
                 setCategoryFilter('');
+                setStatusFilter('');
+                setPriorityFilter('');
+                setSearchParams({ report: nextKey }, { replace: true });
               }}
             >
               {groupedReports.map((group) => (
@@ -169,7 +246,7 @@ export function Reports() {
                 </optgroup>
               ))}
               {extraReports.length > 0 && (
-                <optgroup label="อื่นๆ">
+                <optgroup label="อื่น ๆ">
                   {extraReports.map((m) => (
                     <option value={m.key} key={m.key}>
                       {m.title}
@@ -228,6 +305,32 @@ export function Reports() {
               </select>
             </label>
           )}
+          {statusField && (
+            <label>
+              สถานะ
+              <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+                <option value="">ทุกสถานะ</option>
+                {statusField.options?.map((o) => (
+                  <option key={o} value={o}>
+                    {t(o)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {priorityField && (
+            <label>
+              ความเร่งด่วน
+              <select value={priorityFilter} onChange={(e) => setPriorityFilter(e.target.value)}>
+                <option value="">ทุกระดับ</option>
+                {priorityField.options?.map((o) => (
+                  <option key={o} value={o}>
+                    {t(o)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label>
             สร้างตั้งแต่วันที่
             <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
@@ -238,9 +341,13 @@ export function Reports() {
           </label>
           <label>
             ค้นหา
-            <input value={search} onChange={(e) => setSearch(e.target.value)} />
+            <input
+              placeholder="รหัส ชื่อ หรือคำค้น…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
           </label>
-          {(from || to || search || siteFilter || deptFilter || categoryFilter) && (
+          {hasFilters && (
             <button
               type="button"
               onClick={() => {
@@ -249,6 +356,8 @@ export function Reports() {
                 setSiteFilter('');
                 setDeptFilter('');
                 setCategoryFilter('');
+                setStatusFilter('');
+                setPriorityFilter('');
                 setSearch('');
                 setDebouncedSearch('');
               }}
@@ -256,49 +365,40 @@ export function Reports() {
               ล้างตัวกรอง
             </button>
           )}
-          <button
-            type="button"
-            disabled={!activeModule || busy || !query.data?.rows.length}
-            onClick={() => setPrintOpen(true)}
-          >
-            <Printer size={15} />
-            พิมพ์ / PDF
-          </button>
-          <button
-            type="button"
-            className="primary"
-            disabled={!activeModule || busy}
-            onClick={async () => {
-              if (!activeModule) return;
-              setBusy(true);
-              try {
-                await exportRows(activeModule, {
-                  from,
-                  to,
-                  search: debouncedSearch,
-                  filters: activeFilters,
-                });
-                toast.success('ดาวน์โหลดไฟล์ส่งออกแล้ว');
-              } catch (e) {
-                toast.error(friendlyError(e));
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            {busy ? 'กำลังส่งออก…' : 'ส่งออก Excel ตามตัวกรอง'}
-          </button>
         </div>
-        {query.isLoading ? (
+        {dateRangeInvalid ? (
+          <p className="notice" role="alert" style={{ marginTop: 12 }}>
+            วันที่เริ่มต้นต้องไม่มากกว่าวันที่สิ้นสุด กรุณาตรวจสอบช่วงวันที่ที่เลือก
+          </p>
+        ) : query.isLoading ? (
           <LoadingSkeleton />
         ) : query.isError ? (
           <ErrorState retry={() => void query.refetch()} />
         ) : !query.data?.rows.length ? (
-          <EmptyState />
+          <EmptyState text={hasFilters ? 'ไม่พบข้อมูลที่ตรงกับตัวกรอง' : undefined}>
+            {hasFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFrom('');
+                  setTo('');
+                  setSiteFilter('');
+                  setDeptFilter('');
+                  setCategoryFilter('');
+                  setStatusFilter('');
+                  setPriorityFilter('');
+                  setSearch('');
+                  setDebouncedSearch('');
+                }}
+              >
+                ล้างตัวกรอง
+              </button>
+            )}
+          </EmptyState>
         ) : (
           <>
             <p className="muted" style={{ marginTop: 14 }}>
-              {query.data?.count ?? 0} รายการที่ตรงเงื่อนไข · แสดงตัวอย่างสูงสุด 100 แถว
+              {(query.data?.count ?? 0).toLocaleString('th-TH')} รายการที่ตรงเงื่อนไข · แสดงตัวอย่างสูงสุด 100 แถว
             </p>
             <div className="table-scroll">
               <table>
@@ -312,15 +412,22 @@ export function Reports() {
                 <tbody>
                   {query.data?.rows.map((r) => (
                     <tr key={r.id}>
-                      {activeModule.columns.map((c) => (
-                        <td key={c}>
-                          {['status', 'priority'].includes(c) ? (
-                            <StatusBadge value={r[c]} />
-                          ) : (
-                            (labels[c]?.[String(r[c])] ?? displayValue(c, r[c], key))
-                          )}
-                        </td>
-                      ))}
+                      {activeModule.columns.map((c, i) => {
+                        const cellText = labels[c]?.[String(r[c])] ?? displayValue(c, r[c], key);
+                        return (
+                          <td key={c} title={['status', 'priority'].includes(c) ? undefined : cellText}>
+                            {['status', 'priority'].includes(c) ? (
+                              <StatusBadge value={r[c]} />
+                            ) : i === 0 && activeModule.path ? (
+                              <Link className="record-link" to={`${activeModule.path}/${r.id}`}>
+                                {cellText}
+                              </Link>
+                            ) : (
+                              cellText
+                            )}
+                          </td>
+                        );
+                      })}
                     </tr>
                   ))}
                 </tbody>
@@ -352,6 +459,7 @@ export function Labels() {
   const [categoryFilter, setCategoryFilter] = useState('');
   const [qrPage, setQrPage] = useState(0);
   const [selectingAll, setSelectingAll] = useState(false);
+  const [selectedOnly, setSelectedOnly] = useState(false);
   const [selectedMap, setSelectedMap] = useState<Record<string, Row>>({});
   const [labelSize, setLabelSize] = useState<LabelSize>('a4');
   const [showBarcode, setShowBarcode] = useState(true);
@@ -418,9 +526,13 @@ export function Labels() {
     if (!raw) return;
     const ids = raw.split(',').map((s) => s.trim()).filter(Boolean);
     if (!ids.length) return;
-    void getMany('assets', ids).then((rows) => {
-      setSelectedMap(Object.fromEntries(rows.map((r) => [r.id, r])));
-    });
+    void getMany('assets', ids)
+      .then((rows) => {
+        setSelectedMap(Object.fromEntries(rows.map((r) => [r.id, r])));
+      })
+      .catch((e) => {
+        toast.error(friendlyError(e));
+      });
   }, [canView, searchParams]);
 
   useEffect(() => {
@@ -478,7 +590,7 @@ export function Labels() {
       <PageHeader
         title="ป้ายทรัพย์สิน"
         description="เลือกทรัพย์สินและขนาดสติกเกอร์เพื่อพิมพ์ป้าย QR และบาร์โค้ด 1D"
-        breadcrumbs={[{ label: 'ข้อมูลและรายงาน' }, { label: 'คิวอาร์โค้ด / บาร์โค้ด' }]}
+        breadcrumbs={[{ label: 'จัดการทรัพย์สิน' }, { label: 'ป้าย QR / บาร์โค้ด' }]}
       >
         <button
           type="button"
@@ -486,22 +598,23 @@ export function Labels() {
           disabled={selectedList.length === 0}
           onClick={printSelectedLabels}
         >
+          <Printer size={15} />
           พิมพ์ป้ายที่เลือก ({selectedList.length})
         </button>
       </PageHeader>
       <section className="panel padded no-print">
         <div className="filters import-module-bar">
-          <label>
-            <span>ค้นหาทรัพย์สิน</span>
-            <input
-              placeholder="รหัส, ชื่อ, S/N…"
+          <div style={{ minWidth: 220, flex: '1 1 220px' }}>
+            <SearchInput
+              ariaLabel="ค้นหาทรัพย์สินสำหรับพิมพ์ป้าย"
+              placeholder="ค้นหารหัส, ชื่อ, S/N…"
               value={search}
-              onChange={(e) => {
-                setSearch(e.target.value);
+              onChange={(val) => {
+                setSearch(val);
                 setQrPage(0);
               }}
             />
-          </label>
+          </div>
           <label>
             <span>สาขา</span>
             <select
@@ -621,48 +734,100 @@ export function Labels() {
               ล้างตัวกรอง
             </button>
           )}
-          <button type="button" disabled={selectedList.length === 0} onClick={() => setSelectedMap({})}>
+          <button
+            type="button"
+            className={selectedOnly ? 'primary' : undefined}
+            disabled={selectedList.length === 0 && !selectedOnly}
+            onClick={() => setSelectedOnly((v) => !v)}
+          >
+            ดูเฉพาะที่เลือก ({selectedList.length})
+          </button>
+          <button
+            type="button"
+            disabled={selectedList.length === 0}
+            onClick={() => {
+              setSelectedMap({});
+              setSelectedOnly(false);
+            }}
+          >
             ยกเลิกการเลือกทั้งหมด
           </button>
         </div>
-        {query.isLoading ? (
+        {selectedOnly ? (
+          !selectedList.length ? (
+            <EmptyState text="ยังไม่ได้เลือกทรัพย์สิน" />
+          ) : (
+            <div className="qr-picker-list">
+              {selectedList.map((r) => {
+                const siteName = r.site_id ? refLists.data?.siteMap[String(r.site_id)] : '';
+                const deptName = r.department_id ? refLists.data?.deptMap[String(r.department_id)] : '';
+                const meta = [siteName, deptName].filter(Boolean).join(' / ');
+                return (
+                  <label className="check-row" key={r.id}>
+                    <input
+                      type="checkbox"
+                      checked
+                      onChange={() =>
+                        setSelectedMap((prev) => {
+                          const next = { ...prev };
+                          delete next[r.id];
+                          return next;
+                        })
+                      }
+                    />
+                    <span>
+                      <strong>{String(r.code ?? '—')}</strong> · {String(r.name ?? '—')}
+                      {meta && (
+                        <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                          ({meta})
+                        </span>
+                      )}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          )
+        ) : query.isLoading ? (
           <LoadingSkeleton />
         ) : query.isError ? (
           <ErrorState retry={() => void query.refetch()} />
         ) : !query.data?.rows.length ? (
           <EmptyState text="ไม่พบทรัพย์สินที่ตรงกับเงื่อนไขการกรอง" />
         ) : (
-          query.data.rows.map((r) => {
-            const siteName = r.site_id ? refLists.data?.siteMap[String(r.site_id)] : '';
-            const deptName = r.department_id ? refLists.data?.deptMap[String(r.department_id)] : '';
-            const meta = [siteName, deptName].filter(Boolean).join(' / ');
-            return (
-              <label className="check-row" key={r.id}>
-                <input
-                  type="checkbox"
-                  checked={Boolean(selectedMap[r.id])}
-                  onChange={() =>
-                    setSelectedMap((prev) => {
-                      const next = { ...prev };
-                      if (next[r.id]) delete next[r.id];
-                      else next[r.id] = r;
-                      return next;
-                    })
-                  }
-                />
-                <span>
-                  <strong>{String(r.code ?? '—')}</strong> · {String(r.name ?? '—')}
-                  {meta && (
-                    <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
-                      ({meta})
-                    </span>
-                  )}
-                </span>
-              </label>
-            );
-          })
+          <div className="qr-picker-list">
+            {query.data.rows.map((r) => {
+              const siteName = r.site_id ? refLists.data?.siteMap[String(r.site_id)] : '';
+              const deptName = r.department_id ? refLists.data?.deptMap[String(r.department_id)] : '';
+              const meta = [siteName, deptName].filter(Boolean).join(' / ');
+              return (
+                <label className="check-row" key={r.id}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(selectedMap[r.id])}
+                    onChange={() =>
+                      setSelectedMap((prev) => {
+                        const next = { ...prev };
+                        if (next[r.id]) delete next[r.id];
+                        else next[r.id] = r;
+                        return next;
+                      })
+                    }
+                  />
+                  <span>
+                    <strong>{String(r.code ?? '—')}</strong> · {String(r.name ?? '—')}
+                    {meta && (
+                      <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                        ({meta})
+                      </span>
+                    )}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
         )}
-        {totalMatched > QR_PAGE_SIZE && (
+        {!selectedOnly && totalMatched > QR_PAGE_SIZE && (
           <footer className="pagination" style={{ paddingTop: 12 }}>
             <span>
               หน้า {qrPage + 1} จาก {Math.max(1, Math.ceil(totalMatched / QR_PAGE_SIZE))}
@@ -688,16 +853,32 @@ export function Labels() {
       </section>
       <div className={'label-grid label-grid-' + labelSize}>
         {selectedList.map((r) => (
-          <QRLabel
-            key={r.id}
-            asset={r}
-            size={labelSize}
-            showBarcode={showBarcode}
-            companyName={settings.data?.companyName}
-            departmentName={
-              r.department_id ? (refLists.data?.deptMap[String(r.department_id)] ?? '') : ''
-            }
-          />
+          <div className="qr-preview-item" key={r.id}>
+            <button
+              type="button"
+              className="icon-button qr-preview-remove no-print"
+              aria-label={`นำ ${String(r.code ?? '')} ออกจากรายการพิมพ์`}
+              title="นำออกจากรายการพิมพ์"
+              onClick={() =>
+                setSelectedMap((prev) => {
+                  const next = { ...prev };
+                  delete next[r.id];
+                  return next;
+                })
+              }
+            >
+              <X size={14} />
+            </button>
+            <QRLabel
+              asset={r}
+              size={labelSize}
+              showBarcode={showBarcode}
+              companyName={settings.data?.companyName}
+              departmentName={
+                r.department_id ? (refLists.data?.deptMap[String(r.department_id)] ?? '') : ''
+              }
+            />
+          </div>
         ))}
       </div>
     </>
@@ -705,8 +886,8 @@ export function Labels() {
 }
 
 const masterSectionIcon: Record<string, typeof Building2> = {
-  organization: Building2,
-  classification: FolderTree,
+  org: Building2,
+  catalog: FolderTree,
   operations: Wrench,
 };
 

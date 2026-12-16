@@ -25,7 +25,8 @@ import {
 
 export default function LocalData() {
   const qc = useQueryClient();
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<'backup' | 'persist' | 'restore' | 'reset' | null>(null);
+  const busy = busyAction !== null;
   const [dragging, setDragging] = useState(false);
   const [restoring, setRestoring] = useState<LocalSnapshot | null>(null);
   const [reset, setReset] = useState(false);
@@ -41,8 +42,12 @@ export default function LocalData() {
 
   if (!isDemo) return <EmptyState text="หน้านี้ใช้สำหรับโหมดทดลองบนเครื่อง" />;
 
-  async function run(action: () => Promise<void>, message: string) {
-    setBusy(true);
+  async function run(
+    kind: 'backup' | 'persist' | 'restore' | 'reset',
+    action: () => Promise<void>,
+    message: string,
+  ) {
+    setBusyAction(kind);
     try {
       await action();
       setRestoring(null);
@@ -52,7 +57,7 @@ export default function LocalData() {
     } catch (e) {
       toast.error(friendlyError(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
@@ -70,15 +75,18 @@ export default function LocalData() {
       <PageHeader
         title="ข้อมูลบนเครื่องและการสำรอง"
         description="เก็บข้อมูลต่อเนื่องสำหรับทดลองใช้งานก่อนนำขึ้นระบบจริง"
-        breadcrumbs={[{ label: 'ผู้ดูแลระบบ' }, { label: 'ข้อมูลบนเครื่อง / สำรองข้อมูล' }]}
+        breadcrumbs={[
+          { label: 'ตั้งค่าและผู้ดูแลระบบ' },
+          { label: 'ข้อมูลบนเครื่อง / สำรองข้อมูล' },
+        ]}
       >
         <button
           type="button"
           className="primary"
           disabled={busy || !query.data}
-          onClick={() => void run(downloadBackup, 'ดาวน์โหลดไฟล์สำรองแล้ว')}
+          onClick={() => void run('backup', downloadBackup, 'ดาวน์โหลดไฟล์สำรองแล้ว')}
         >
-          สำรองข้อมูลทั้งหมด
+          {busyAction === 'backup' ? 'กำลังสำรองข้อมูล…' : 'สำรองข้อมูลทั้งหมด'}
         </button>
       </PageHeader>
       {query.isLoading ? (
@@ -92,11 +100,25 @@ export default function LocalData() {
             <dl className="definition-grid">
               <div>
                 <dt>ทรัพย์สิน</dt>
-                <dd>{query.data.snapshot.tables.assets.length} รายการ</dd>
+                <dd>{(query.data.snapshot.tables.assets?.length ?? 0).toLocaleString('th-TH')} รายการ</dd>
+              </div>
+              <div>
+                <dt>รายการแจ้งซ่อม / ใบงานซ่อม</dt>
+                <dd>
+                  {(query.data.snapshot.tables.maintenance_requests?.length ?? 0).toLocaleString('th-TH')} /{' '}
+                  {(query.data.snapshot.tables.work_orders?.length ?? 0).toLocaleString('th-TH')} รายการ
+                </dd>
+              </div>
+              <div>
+                <dt>พนักงาน / อะไหล่</dt>
+                <dd>
+                  {(query.data.snapshot.tables.employees?.length ?? 0).toLocaleString('th-TH')} คน /{' '}
+                  {(query.data.snapshot.tables.spare_parts?.length ?? 0).toLocaleString('th-TH')} รายการ
+                </dd>
               </div>
               <div>
                 <dt>ไฟล์แนบ</dt>
-                <dd>{query.data.snapshot.tables.attachments.length} ไฟล์</dd>
+                <dd>{(query.data.snapshot.tables.attachments?.length ?? 0).toLocaleString('th-TH')} ไฟล์</dd>
               </div>
               <div>
                 <dt>บันทึกล่าสุด</dt>
@@ -131,16 +153,20 @@ export default function LocalData() {
               type="button"
               disabled={busy}
               onClick={() =>
-                void run(async () => {
-                  const granted = await navigator.storage?.persist();
-                  if (!granted)
-                    throw new Error(
-                      'เบราว์เซอร์ยังไม่อนุญาตให้สงวนพื้นที่ กรุณาสำรองข้อมูลเป็นระยะ',
-                    );
-                }, 'เบราว์เซอร์อนุญาตให้สงวนพื้นที่ข้อมูลแล้ว')
+                void run(
+                  'persist',
+                  async () => {
+                    const granted = await navigator.storage?.persist();
+                    if (!granted)
+                      throw new Error(
+                        'เบราว์เซอร์ยังไม่อนุญาตให้สงวนพื้นที่ กรุณาสำรองข้อมูลเป็นระยะ',
+                      );
+                  },
+                  'เบราว์เซอร์อนุญาตให้สงวนพื้นที่ข้อมูลแล้ว',
+                )
               }
             >
-              ขอสงวนพื้นที่เก็บข้อมูล
+              {busyAction === 'persist' ? 'กำลังขอสิทธิ์…' : 'ขอสงวนพื้นที่เก็บข้อมูล'}
             </button>
           </section>
         )
@@ -192,10 +218,14 @@ export default function LocalData() {
           busy={busy}
           onClose={() => setRestoring(null)}
           onConfirm={() =>
-            void run(async () => {
-              await downloadBackup();
-              await restoreLocal(restoring);
-            }, 'กู้คืนข้อมูลแล้ว')
+            void run(
+              'restore',
+              async () => {
+                await downloadBackup();
+                await restoreLocal(restoring);
+              },
+              'กู้คืนข้อมูลแล้ว',
+            )
           }
         />
       )}
@@ -206,10 +236,14 @@ export default function LocalData() {
           busy={busy}
           onClose={() => setReset(false)}
           onConfirm={() =>
-            void run(async () => {
-              await downloadBackup();
-              await resetLocal();
-            }, 'รีเซ็ตข้อมูลทดลองแล้ว')
+            void run(
+              'reset',
+              async () => {
+                await downloadBackup();
+                await resetLocal();
+              },
+              'รีเซ็ตข้อมูลทดลองแล้ว',
+            )
           }
         />
       )}

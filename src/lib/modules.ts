@@ -14,7 +14,7 @@ const n = (key: string, label: string, required = false) =>
   f(key, label, 'number', { min: 0, required });
 const d = (key: string, label: string) => f(key, label, 'date');
 const note = f('notes', 'Notes', 'textarea');
-const basic = [f('code', 'Code'), f('name', 'Name', 'text', { required: true }), note];
+const basic = [f('code', 'Code'), f('name', 'Name', 'text', { required: true })];
 const make = (
   key: string,
   title: string,
@@ -84,14 +84,15 @@ export const workStatuses = [
 ];
 export const priorities = ['Low', 'Medium', 'High', 'Critical'];
 export const modules: Module[] = [
-  make('companies', 'Companies', 'Administration', basic),
-  make('sites', 'Sites', 'Administration', [...basic, r('company_id', 'Company', 'companies')]),
-  make('buildings', 'Buildings', 'Administration', [...basic, r('site_id', 'Site', 'sites')]),
+  make('companies', 'Companies', 'Administration', [...basic, note]),
+  make('sites', 'Sites', 'Administration', [...basic, r('company_id', 'Company', 'companies'), note]),
+  make('buildings', 'Buildings', 'Administration', [...basic, r('site_id', 'Site', 'sites'), note]),
   make('locations', 'Locations', 'Asset Management', [
     ...basic,
     r('building_id', 'Building', 'buildings'),
     f('floor', 'Floor'),
     s('kind', 'Type', ['Room', 'Area', 'Floor']),
+    note,
   ]),
   make('departments', 'Departments', 'Asset Management', [
     f('code', 'Department code'),
@@ -101,27 +102,31 @@ export const modules: Module[] = [
     ...basic,
     f('email', 'Email', 'email'),
     r('department_id', 'Department', 'departments'),
+    note,
   ]),
-  make('asset_categories', 'Categories', 'Asset Management', basic, { path: '/categories' }),
+  make('asset_categories', 'Categories', 'Asset Management', [...basic, note], { path: '/categories' }),
   make('asset_subcategories', 'Subcategories', 'Administration', [
     ...basic,
     r('category_id', 'Category', 'asset_categories', true),
+    note,
   ]),
-  make('brands', 'Brands', 'Asset Management', basic),
-  make('manufacturers', 'Manufacturers', 'Administration', basic),
-  make('asset_models', 'Models', 'Asset Management', [...basic, r('brand_id', 'Brand', 'brands')], {
+  make('brands', 'Brands', 'Asset Management', [...basic, note]),
+  make('manufacturers', 'Manufacturers', 'Administration', [...basic, note]),
+  make('asset_models', 'Models', 'Asset Management', [...basic, r('brand_id', 'Brand', 'brands'), note], {
     path: '/models',
   }),
-  make('maintenance_categories', 'Maintenance Categories', 'Administration', basic),
-  make('units', 'Units', 'Administration', basic),
+  make('maintenance_categories', 'Maintenance Categories', 'Administration', [...basic, note]),
+  make('units', 'Units', 'Administration', [...basic, note]),
   make('status_values', 'Status Values', 'Administration', [
     ...basic,
     f('module', 'Module', 'text', { required: true }),
+    note,
   ]),
   make('priorities', 'Priorities', 'Administration', [
     ...basic,
     n('response_hours', 'Response target (hours)', true),
     n('resolution_hours', 'Resolution target (hours)', true),
+    note,
   ]),
   make(
     'vendors',
@@ -234,12 +239,12 @@ export const modules: Module[] = [
       r('asset_id', 'Asset', 'assets', true),
       s('kind', 'Movement type', ['transfer', 'relocation', 'repair'], true),
       r('from_location_id', 'Previous location', 'locations'),
-      r('to_location_id', 'New location', 'locations'),
-      r('from_employee_id', 'Previous employee', 'employees'),
-      r('to_employee_id', 'New employee', 'employees'),
-      r('to_department_id', 'New department', 'departments'),
       r('to_site_id', 'New site', 'sites'),
       r('to_building_id', 'New building', 'buildings'),
+      r('to_location_id', 'New location', 'locations'),
+      r('to_department_id', 'New department', 'departments'),
+      r('from_employee_id', 'Previous employee', 'employees'),
+      r('to_employee_id', 'New employee', 'employees'),
       f('reason', 'Reason', 'textarea', { required: true }),
       note,
     ],
@@ -330,7 +335,11 @@ export const modules: Module[] = [
       f('required_parts', 'Required parts', 'textarea'),
       f('active', 'Active', 'boolean'),
     ],
-    { path: '/maintenance/preventive', noDelete: true },
+    {
+      path: '/maintenance/preventive',
+      noDelete: true,
+      columns: ['name', 'asset_id', 'recurrence', 'next_maintenance', 'technician_id', 'active'],
+    },
   ),
   make(
     'spare_parts',
@@ -406,7 +415,11 @@ export const modules: Module[] = [
       n('cost', 'Cost'),
       note,
     ],
-    { path: '/licenses', noDelete: true },
+    {
+      path: '/licenses',
+      noDelete: true,
+      columns: ['name', 'software_id', 'license_type', 'purchased_quantity', 'expiration_date'],
+    },
   ),
   make('license_allocations', 'License Allocations', 'IT Management', [
     r('license_id', 'License', 'software_licenses', true),
@@ -431,7 +444,10 @@ export const modules: Module[] = [
       n('warning_days', 'Warning days'),
       note,
     ],
-    { noDelete: true },
+    {
+      noDelete: true,
+      columns: ['code', 'name', 'vendor_id', 'start_date', 'end_date', 'value'],
+    },
   ),
   make(
     'warranties',
@@ -534,7 +550,7 @@ export const modules: Module[] = [
       f('module', 'Module'),
       f('entity_id', 'Entity ID'),
       f('action', 'Action'),
-      f('actor_id', 'User'),
+      r('actor_id', 'User', 'profiles'),
       f('old_value', 'Old value'),
       f('new_value', 'New value'),
       f('created_at', 'Timestamp'),

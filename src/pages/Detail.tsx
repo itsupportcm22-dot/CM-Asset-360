@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeftRight,
   Play,
@@ -21,7 +21,9 @@ import {
 import { toast } from 'sonner';
 import type { Module, Row, Value } from '../types/domain';
 import { byKey } from '../lib/modules';
-import { get, list, save, rpc } from '../services/data';
+import { breadcrumbsForModule } from '../lib/navigation';
+import { get, getMany, list, save, rpc } from '../services/data';
+import { useSystemSettings } from '../services/settings';
 import { invalidateModule } from '../services/query-cache';
 import { useLabels } from '../services/labels';
 import {
@@ -34,7 +36,7 @@ import {
   Modal,
 } from '../components/ui';
 import { RecordForm } from '../components/RecordForm';
-import { QRLabel } from '../components/QRLabel';
+import { QRLabel, type LabelSize } from '../components/QRLabel';
 import { Attachments } from '../components/Attachments';
 import { PrintDocumentModal } from '../components/PrintDocuments';
 import { PMChecklist } from '../components/PMChecklist';
@@ -207,14 +209,25 @@ export default function Detail({
 }) {
   const { id } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
   const { grants } = useAuth();
+  const systemSettings = useSystemSettings();
+  const rawReturnTo =
+    typeof location.state === 'object' && location.state && 'returnTo' in location.state
+      ? String((location.state as { returnTo?: unknown }).returnTo ?? '')
+      : '';
+  const returnTo =
+    rawReturnTo.startsWith('/') && !rawReturnTo.startsWith('//') ? rawReturnTo : module.path;
   const [approve, setApprove] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
   const [woAction, setWoAction] = useState<'verify' | 'close' | null>(null);
   const [woNotes, setWoNotes] = useState('');
   const [completeOpen, setCompleteOpen] = useState(false);
+  const [pmChecklistDirty, setPmChecklistDirty] = useState(false);
+  const [qrSize, setQrSize] = useState<LabelSize>('a4');
   const [repairDetails, setRepairDetails] = useState('');
   const [rootCause, setRootCause] = useState('');
   const [correctiveAction, setCorrectiveAction] = useState('');
@@ -225,7 +238,13 @@ export default function Detail({
   const [showEmpty, setShowEmpty] = useState(false);
   const [printDoc, setPrintDoc] = useState<'handover' | 'work_order' | null>(null);
   const [quickRepairOpen, setQuickRepairOpen] = useState(false);
-  const [tab, setTab] = useState('Overview');
+  const tab = searchParams.get('tab') || 'Overview';
+  const setTab = (nextTab: string) => {
+    const next = new URLSearchParams(searchParams);
+    if (nextTab === 'Overview') next.delete('tab');
+    else next.set('tab', nextTab);
+    setSearchParams(next, { replace: true });
+  };
   const [form, setForm] = useState<Module | null>(null);
   const [duplicating, setDuplicating] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -253,7 +272,6 @@ export default function Detail({
 
   // Reset transient UI state whenever navigating between records of the same module.
   useEffect(() => {
-    setTab('Overview');
     setForm(null);
     setDuplicating(false);
     setMoreOpen(false);
@@ -263,6 +281,7 @@ export default function Detail({
     setWoAction(null);
     setWoNotes('');
     setCompleteOpen(false);
+    setPmChecklistDirty(false);
     setPending(null);
     setPrintDoc(null);
     setQuickRepairOpen(false);
@@ -279,6 +298,22 @@ export default function Detail({
     queryFn: () =>
       list('audit_logs', { filters: { module: module.key, entity_id: id! }, size: 100 }),
     enabled: tab === 'Audit History' && can(grants, 'audit_logs', 'view'),
+  });
+  const actorIds = useMemo(
+    () =>
+      [...new Set((history.data?.rows ?? []).map((item) => String(item.actor_id ?? '')).filter(Boolean))],
+    [history.data?.rows],
+  );
+  const actorsQuery = useQuery({
+    queryKey: ['history-actors', actorIds],
+    enabled: tab === 'Audit History' && actorIds.length > 0 && can(grants, 'profiles', 'view'),
+    staleTime: 300_000,
+    queryFn: async () => {
+      const profiles = await getMany('profiles', actorIds, 'id,name,email');
+      return Object.fromEntries(
+        profiles.map((p) => [p.id, String(p.name || p.email || p.id)]),
+      );
+    },
   });
   const historyExtraIds = useMemo(() => {
     const map: Record<string, Set<string>> = {};
@@ -329,14 +364,14 @@ export default function Detail({
   const links = (related[module.key] ?? []).filter((r) => can(grants, r.key, 'view'));
   const tabs = [
     'Overview',
-    ...(module.key === 'assets' ? ['Location'] : []),
     ...links.map((r) => r.label),
     ...(!['roles', 'profiles', 'audit_logs', 'system_settings'].includes(module.key)
       ? ['Attachments']
       : []),
     ...(can(grants, 'audit_logs', 'view') ? ['Audit History'] : []),
   ];
-  const rel = links.find((r) => r.label === tab);
+  const activeTab = tabs.includes(tab) ? tab : 'Overview';
+  const rel = links.find((r) => r.label === activeTab);
 
   async function commit(values: Record<string, Value | undefined>) {
     if (!form) return;
@@ -384,28 +419,49 @@ export default function Detail({
 
   const renderFieldsList = (fieldsList: Module['fields']) => (
     <dl className="definition-grid">
-      {fieldsList.map((f) => (
-        <div key={f.key}>
-          <dt>{f.label}</dt>
-          <dd>
-            {labels[f.key]?.[String(row[f.key])] ?? displayValue(f.key, row[f.key], module.key)}
-          </dd>
-        </div>
-      ))}
+      {fieldsList.map((f) => {
+        const rawVal = row[f.key];
+        const text = labels[f.key]?.[String(rawVal)] ?? displayValue(f.key, rawVal, module.key);
+        const refMod = f.ref ? byKey[f.ref] : undefined;
+        const canLinkRef =
+          Boolean(rawVal) && Boolean(refMod?.path) && Boolean(f.ref && can(grants, f.ref, 'view'));
+        return (
+          <div key={f.key}>
+            <dt>{f.label}</dt>
+            <dd>
+              {canLinkRef && refMod ? (
+                <Link
+                  className="record-link"
+                  to={`${refMod.path}/${String(rawVal)}`}
+                  state={{ returnTo: location.pathname + location.search }}
+                >
+                  {text}
+                </Link>
+              ) : (
+                text
+              )}
+            </dd>
+          </div>
+        );
+      })}
     </dl>
   );
+
+  const baseCrumbs = breadcrumbsForModule(module.key, module.title);
+  const detailCrumbs = [
+    ...baseCrumbs.slice(0, -1),
+    { label: module.title, to: returnTo },
+    { label: String(row.code ?? title) },
+  ];
 
   return (
     <>
       <PageHeader
         title={title}
         description={module.title + ' / ' + String(row.code ?? 'รายละเอียดรายการ')}
-        breadcrumbs={[
-          { label: module.title, to: module.path },
-          { label: String(row.code ?? title) },
-        ]}
+        breadcrumbs={detailCrumbs}
       >
-        <Link className="button" to={module.path}>
+        <Link className="button" to={returnTo}>
           กลับไปหน้ารายการ
         </Link>
         {module.key === 'asset_disposals' &&
@@ -647,6 +703,12 @@ export default function Detail({
                   className="primary"
                   disabled={busy}
                   onClick={() => {
+                    if (pmChecklistDirty) {
+                      toast.warning(
+                        'คุณมีการแก้ไขรายการตรวจเช็ก (PM) ที่ยังไม่ได้บันทึก กรุณากด "บันทึกผลตรวจเช็ก" ด้านล่างก่อนปิดซ่อมเสร็จ',
+                      );
+                      return;
+                    }
                     setRepairDetails(String(row.repair_details ?? ''));
                     setRootCause(String(row.root_cause ?? ''));
                     setCorrectiveAction(String(row.corrective_action ?? ''));
@@ -688,13 +750,21 @@ export default function Detail({
         </div>
       )}
 
+      {(isDisposedAsset || isLockedWO) && (
+        <p className="notice" role="status">
+          {isDisposedAsset
+            ? 'ทรัพย์สินนี้อยู่ในสถานะจำหน่ายแล้ว / เลิกใช้งาน จึงเปิดดูประวัติได้อย่างเดียวและไม่สามารถแก้ไขได้'
+            : 'ใบงานซ่อมนี้ถูกปิดหรือยกเลิกแล้ว จึงเปิดดูประวัติได้อย่างเดียวและไม่สามารถแก้ไขได้'}
+        </p>
+      )}
+
       <div className="tabs" role="tablist">
         {tabs.map((t) => (
           <button
             type="button"
             role="tab"
-            aria-selected={tab === t}
-            className={tab === t ? 'selected' : ''}
+            aria-selected={activeTab === t}
+            className={activeTab === t ? 'selected' : ''}
             key={t}
             onClick={() => setTab(t)}
           >
@@ -703,13 +773,13 @@ export default function Detail({
         ))}
       </div>
 
-      {(tab === 'Overview' || tab === 'Location') && (
+      {activeTab === 'Overview' && (
         <div className="detail-grid">
           <section className="panel padded">
             <div className="section-heading">
-              <h2>{tab === 'Location' ? 'สถานที่และผู้รับผิดชอบ' : 'ข้อมูลรายการ'}</h2>
+              <h2>ข้อมูลรายการ</h2>
               <div className="actions">
-                {module.key === 'assets' && tab === 'Overview' && (
+                {module.key === 'assets' && (
                   <label className="check-row" style={{ margin: 0, fontWeight: 500 }}>
                     <input
                       type="checkbox"
@@ -724,7 +794,7 @@ export default function Detail({
               </div>
             </div>
 
-            {module.key === 'assets' && tab === 'Overview' ? (
+            {module.key === 'assets' ? (
               <div className="detail-groups">
                 {assetGroups.map((group) => {
                   const groupFields = module.fields.filter(
@@ -752,15 +822,7 @@ export default function Detail({
               </div>
             ) : (
               <>
-                {renderFieldsList(
-                  module.fields.filter(
-                    (f) =>
-                      tab !== 'Location' ||
-                      /location|company|site|building|floor|department|employee|custodian/.test(
-                        f.key,
-                      ),
-                  ),
-                )}
+                {renderFieldsList(module.fields)}
                 <dl className="definition-grid" style={{ marginTop: 18 }}>
                   {module.key === 'asset_disposals' && row.approved_at && (
                     <div>
@@ -829,14 +891,33 @@ export default function Detail({
           </section>
           {module.key === 'assets' && (
             <section className="panel padded">
-              <QRLabel
-                asset={row}
-                departmentName={
-                  row.department_id ? (labels.department_id?.[String(row.department_id)] ?? '') : ''
-                }
-              />
+              <div className="no-print" style={{ marginBottom: 10 }}>
+                <label style={{ fontSize: 12 }}>
+                  ขนาดป้าย QR สำหรับพิมพ์
+                  <select
+                    aria-label="เลือกขนาดป้าย QR"
+                    value={qrSize}
+                    onChange={(e) => setQrSize(e.target.value as LabelSize)}
+                  >
+                    <option value="a4">มาตรฐาน A4</option>
+                    <option value="thermal-70x40">สติกเกอร์ความร้อน 70×40 มม.</option>
+                    <option value="thermal-50x30">สติกเกอร์ความร้อน 50×30 มม.</option>
+                  </select>
+                </label>
+              </div>
+              <div className={qrSize !== 'a4' ? 'label-grid-' + qrSize : undefined}>
+                <QRLabel
+                  asset={row}
+                  size={qrSize}
+                  companyName={systemSettings.data?.companyName}
+                  departmentName={
+                    row.department_id ? (labels.department_id?.[String(row.department_id)] ?? '') : ''
+                  }
+                />
+              </div>
               <button
                 type="button"
+                className="no-print"
                 style={{ marginTop: 12, width: '100%' }}
                 onClick={() => {
                   document.body.dataset.printMode = 'qr';
@@ -854,13 +935,17 @@ export default function Detail({
           )}
         </div>
       )}
-      {tab === 'Overview' && ['roles', 'profiles'].includes(module.key) && (
+      {activeTab === 'Overview' && ['roles', 'profiles'].includes(module.key) && (
         <AccessEditor module={module.key} record={row} />
       )}
-      {tab === 'Overview' && module.key === 'work_orders' && (
-        <PMChecklist order={row} canEdit={can(grants, 'work_orders', 'update')} />
+      {activeTab === 'Overview' && module.key === 'work_orders' && (
+        <PMChecklist
+          order={row}
+          canEdit={can(grants, 'work_orders', 'update')}
+          onDirtyChange={setPmChecklistDirty}
+        />
       )}
-      {tab === 'Overview' && module.key === 'employees' && <EmployeeClearance employee={row} />}
+      {activeTab === 'Overview' && module.key === 'employees' && <EmployeeClearance employee={row} />}
       {rel && (
         <Records
           key={rel.key}
@@ -869,24 +954,42 @@ export default function Detail({
           embedded
         />
       )}
-      {tab === 'Attachments' && <Attachments module={module.key} entityId={row.id} />}
-      {tab === 'Audit History' && (
+      {activeTab === 'Attachments' && <Attachments module={module.key} entityId={row.id} />}
+      {activeTab === 'Audit History' && (
         <section className="panel padded">
           <h2>ประวัติการใช้งาน</h2>
-          {history.isError ? (
+          {history.isLoading ? (
+            <LoadingSkeleton />
+          ) : history.isError ? (
             <ErrorState retry={() => void history.refetch()} />
           ) : !history.data?.rows.length ? (
             <EmptyState text="ยังไม่มีประวัติการแก้ไขสำหรับรายการนี้" />
           ) : (
-            history.data.rows.map((item) => (
-              <article className="timeline-item" key={item.id}>
-                <div className="timeline-head">
-                  <StatusBadge value={item.action} />
-                  <time>{formatDate(item.created_at, true)}</time>
-                </div>
-                <AuditDiff item={item} module={module} labels={labels} />
-              </article>
-            ))
+            <>
+              {history.data.count > history.data.rows.length && (
+                <p className="muted" style={{ marginBottom: 10 }}>
+                  แสดง {history.data.rows.length} รายการล่าสุด จากทั้งหมด{' '}
+                  {history.data.count.toLocaleString('th-TH')} รายการ
+                </p>
+              )}
+              {history.data.rows.map((item) => {
+                const actorName = item.actor_id
+                  ? (actorsQuery.data?.[String(item.actor_id)] ?? String(item.actor_id).slice(0, 8))
+                  : 'ระบบ';
+                return (
+                  <article className="timeline-item" key={item.id}>
+                    <div className="timeline-head">
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                        <StatusBadge value={item.action} />
+                        <small className="muted">โดย {actorName}</small>
+                      </span>
+                      <time>{formatDate(item.created_at, true)}</time>
+                    </div>
+                    <AuditDiff item={item} module={module} labels={labels} />
+                  </article>
+                );
+              })}
+            </>
           )}
         </section>
       )}
@@ -952,12 +1055,9 @@ export default function Detail({
           }}
           onSubmit={async (values) => {
             if (
-              [
-                'asset_assignments',
-                'asset_movements',
-                'asset_disposals',
-                'inventory_transactions',
-              ].includes(form.key) ||
+              ['asset_movements', 'asset_disposals', 'inventory_transactions'].includes(
+                form.key,
+              ) ||
               ['Closed', 'Cancelled'].includes(String(values.status))
             )
               setPending(values);
@@ -1133,6 +1233,8 @@ export default function Detail({
               ? 'การตรวจรับจะบันทึกว่าตรวจสอบผลการซ่อมเรียบร้อยแล้ว'
               : 'เมื่อปิดใบงานแล้วจะไม่สามารถกลับมาเปิดแก้ไขได้อีก'
           }
+          tone={woAction === 'verify' ? 'primary' : 'danger'}
+          confirmLabel={woAction === 'verify' ? 'ตรวจรับงาน' : 'ปิดใบงาน'}
           busy={busy}
           onClose={() => setWoAction(null)}
           onConfirm={async () => {
@@ -1168,6 +1270,12 @@ export default function Detail({
         <ConfirmDialog
           title="ยืนยันการดำเนินงาน"
           message="การดำเนินการนี้จะเปลี่ยนข้อมูลการปฏิบัติงานและบันทึกประวัติ"
+          tone={
+            form?.key === 'asset_disposals' ||
+            ['Closed', 'Cancelled'].includes(String(pending.status))
+              ? 'danger'
+              : 'primary'
+          }
           busy={busy}
           onClose={() => setPending(null)}
           onConfirm={() => void commit(pending)}

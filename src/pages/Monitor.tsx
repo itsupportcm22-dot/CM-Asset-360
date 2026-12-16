@@ -6,6 +6,8 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
+  Copy,
+  Download,
   Laptop,
   LayoutGrid,
   List,
@@ -32,7 +34,10 @@ import {
   MetricCard,
   Modal,
   PageHeader,
+  SearchInput,
 } from '../components/ui';
+import { copyText } from '../lib/clipboard';
+import { downloadRdpFile } from '../components/ItQuickTools';
 import {
   groupComputersBySubnet,
   normalizeSubnetPrefix,
@@ -262,8 +267,28 @@ export default function Monitor() {
     next.set('subnet', prefix);
     setSearchParams(next, { replace: true });
     setStatusFilter('all');
-    setSearch('');
   }
+
+  const otherSubnetHits = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return [];
+    const data = inventoryQuery.data;
+    return groups
+      .filter((g) => g.prefix !== activeGroup?.prefix)
+      .map((g) => ({
+        prefix: g.prefix,
+        label: g.label,
+        count: g.computers.filter((comp) => {
+          const dept = data?.deptMap[String(comp.department_id ?? '')] ?? '';
+          const emp = data?.empMap[String(comp.employee_id ?? '')] ?? '';
+          const loc = data?.locMap[String(comp.location_id ?? '')] ?? '';
+          return [comp.ip_address, comp.hostname, comp.name, comp.code, dept, emp, loc].some(
+            (v) => v && String(v).toLowerCase().includes(q),
+          );
+        }).length,
+      }))
+      .filter((hit) => hit.count > 0);
+  }, [groups, activeGroup?.prefix, search, inventoryQuery.data]);
 
   // Ping ONLY the computers in the currently viewed subnet page!
   const activeIps = useMemo(
@@ -429,7 +454,7 @@ export default function Monitor() {
           <div className="wallboard-brand">
             <img src={theme.logo} alt={theme.name} className="wallboard-logo" />
             <div>
-              <strong>{theme.name} · IT Wallboard</strong>
+              <strong>{theme.name} · โหมดจอทีวี</strong>
               <small className="muted">
                 {activeGroup ? `วง ${activeGroup.label} (${activeGroup.cidr})` : 'มอนิเตอร์เครือข่าย'}
                 {intervalMs > 0 ? ` · รีเฟรชทุก ${intervalMs / 1000} วิ` : ''}
@@ -468,7 +493,7 @@ export default function Monitor() {
         <PageHeader
           title="มอนิเตอร์คอมพิวเตอร์ออนไลน์"
           description="ติดตามสถานะออนไลน์เฉพาะคอมพิวเตอร์ (Desktop / Laptop / Server) แยกดูทีละวง IP วงละหน้า"
-          breadcrumbs={[{ label: 'จัดการไอที' }, { label: 'มอนิเตอร์คอมพิวเตอร์' }]}
+          breadcrumbs={[{ label: 'ไอทีและเครือข่าย' }, { label: 'มอนิเตอร์คอมพิวเตอร์' }]}
         >
           <button type="button" onClick={toggleWallboard} title="เปิดเต็มจอสำหรับแสดงบนทีวีห้อง IT">
             <Maximize2 size={15} />
@@ -597,9 +622,9 @@ export default function Monitor() {
 
               {probeQuery.data?.mode === 'agent' && (
                 <p className="notice" style={{ marginBottom: 16 }}>
-                  กำลังแสดงสถานะออนไลน์จากเวลา <code>ออนไลน์ล่าสุด</code> ของ PowerShell Agent (ภายใน 15 นาทีล่าสุด) —
-                  หากต้องการ Ping เช็กสดแบบเรียลไทม์ ให้เปิดผ่านเซิร์ฟเวอร์ในวง LAN (<code>npm run local</code> หรือ{' '}
-                  <code>npm run dev</code>)
+                  กำลังแสดงสถานะออนไลน์จากข้อมูล Agent ล่าสุดภายใน 15 นาที · หากต้องการเช็ก Ping
+                  สดแบบเรียลไทม์ ให้เชื่อมต่อผ่านเซิร์ฟเวอร์ภายในวง LAN (การปักหมุดวง IP
+                  และเครื่องสำคัญจะบันทึกแยกตามเบราว์เซอร์นี้)
                 </p>
               )}
 
@@ -625,16 +650,18 @@ export default function Monitor() {
                 <MetricCard
                   label={`คอมพิวเตอร์ในวง ${activeGroup.label}`}
                   value={totalInSubnet}
-                  hint={`Subnet ${activeGroup.cidr}`}
+                  hint={`วงเครือข่าย ${activeGroup.cidr}`}
                   icon={<DesktopIcon size={18} />}
                 />
                 <MetricCard
                   label="ออนไลน์ขณะนี้"
                   value={onlineCount}
                   hint={
-                    probeQuery.data
-                      ? `ตรวจล่าสุด ${formatDate(probeQuery.data.checkedAt, true)}`
-                      : 'กำลังตรวจเช็ก…'
+                    totalInSubnet === 0
+                      ? 'ไม่มีเครื่องในวงนี้'
+                      : probeQuery.data
+                        ? `ตรวจล่าสุด ${formatDate(probeQuery.data.checkedAt, true)}`
+                        : 'กำลังตรวจเช็ก…'
                   }
                   icon={<Wifi size={18} />}
                 />
@@ -654,17 +681,15 @@ export default function Monitor() {
 
               <section className="panel">
                 <div className="table-toolbar" style={{ flexWrap: 'wrap' }}>
-                  <div className="search-input">
-                    <input
-                      aria-label="ค้นหาคอมพิวเตอร์ในวงนี้"
-                      placeholder={`ค้นหาในวง ${activeGroup.label} (IP, Hostname, ชื่อเครื่อง, แผนก)…`}
-                      value={search}
-                      onChange={(e) => setSearch(e.target.value)}
-                    />
-                  </div>
+                  <SearchInput
+                    ariaLabel="ค้นหาคอมพิวเตอร์"
+                    placeholder={`ค้นหาในวง ${activeGroup.label} หรือข้ามวง (IP, ชื่อเครื่อง, แผนก)…`}
+                    value={search}
+                    onChange={setSearch}
+                  />
                   <select
                     aria-label="กรองสถานะออนไลน์"
-                    style={{ width: 170 }}
+                    className="toolbar-select"
                     value={statusFilter}
                     onChange={(e) => setStatusFilter(e.target.value as 'all' | 'online' | 'offline')}
                   >
@@ -676,6 +701,7 @@ export default function Monitor() {
                     type="button"
                     className={criticalOnly ? 'primary' : ''}
                     aria-pressed={criticalOnly}
+                    title="รายการปักหมุดเครื่องสำคัญเก็บไว้ในเบราว์เซอร์นี้"
                     onClick={() => setCriticalOnly((v) => !v)}
                   >
                     <Star size={14} fill={criticalOnly ? 'currentColor' : 'none'} />
@@ -683,7 +709,7 @@ export default function Monitor() {
                   </button>
                   <select
                     aria-label="รอบการเช็กอัตโนมัติ"
-                    style={{ width: 175 }}
+                    className="toolbar-select"
                     value={intervalMs}
                     onChange={(e) => setIntervalMs(Number(e.target.value))}
                   >
@@ -714,6 +740,32 @@ export default function Monitor() {
                   </div>
                 </div>
 
+                {otherSubnetHits.length > 0 && (
+                  <div
+                    className="actions"
+                    style={{
+                      padding: '8px 16px',
+                      borderBottom: '1px solid var(--border)',
+                      background: 'var(--soft-bg)',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <span className="muted" style={{ fontSize: 12.5 }}>
+                      พบคำค้น “{search.trim()}” ในวงอื่นด้วย:
+                    </span>
+                    {otherSubnetHits.map((hit) => (
+                      <button
+                        key={hit.prefix}
+                        type="button"
+                        onClick={() => selectSubnet(hit.prefix)}
+                      >
+                        วง {hit.label} ({hit.count} เครื่อง)
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 {totalInSubnet === 0 ? (
                   <div className="empty">
                     <DesktopIcon size={28} />
@@ -724,7 +776,20 @@ export default function Monitor() {
                     </Link>
                   </div>
                 ) : !visibleComputers.length ? (
-                  <EmptyState text="ไม่พบคอมพิวเตอร์ที่ตรงกับเงื่อนไขกรองในวงนี้" />
+                  <EmptyState text="ไม่พบคอมพิวเตอร์ที่ตรงกับเงื่อนไขกรองในวงนี้">
+                    {(search.trim() || statusFilter !== 'all' || criticalOnly) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearch('');
+                          setStatusFilter('all');
+                          setCriticalOnly(false);
+                        }}
+                      >
+                        ล้างตัวกรอง
+                      </button>
+                    )}
+                  </EmptyState>
                 ) : viewMode === 'grid' ? (
                   <div className="monitor-grid">
                     {visibleComputers.map(({ comp, ip, probe, isCritical }) => {
@@ -763,21 +828,48 @@ export default function Monitor() {
                             <Link className="monitor-ip monitor-card-link" to={'/assets/' + comp.id}>
                               {ip}
                             </Link>
-                            <button
-                              type="button"
-                              className={'star-pin' + (isCritical ? ' pinned' : '')}
-                              aria-label={
-                                isCritical
-                                  ? `ยกเลิกปักหมุดเครื่องสำคัญ ${comp.hostname || comp.name}`
-                                  : `ปักหมุดเครื่องสำคัญ ${comp.hostname || comp.name}`
-                              }
-                              title={isCritical ? 'เครื่องสำคัญ (คลิกเพื่อยกเลิก)' : 'ปักหมุดเป็นเครื่องสำคัญ'}
-                              onClick={() =>
-                                toggleCritical(comp.id, String(comp.hostname || comp.name))
-                              }
-                            >
-                              <Star size={14} fill={isCritical ? 'currentColor' : 'none'} />
-                            </button>
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                              <button
+                                type="button"
+                                className="star-pin"
+                                aria-label={`คัดลอกที่อยู่ IP ${ip}`}
+                                title="คัดลอกที่อยู่ IP"
+                                onClick={async () => {
+                                  const ok = await copyText(ip);
+                                  if (ok) toast.success(`คัดลอก IP: ${ip}`);
+                                  else toast.error('คัดลอกไม่สำเร็จ');
+                                }}
+                              >
+                                <Copy size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="star-pin"
+                                aria-label={`ดาวน์โหลดไฟล์รีโมต ${ip}.rdp`}
+                                title="รีโมตคอมพิวเตอร์ (.rdp)"
+                                onClick={() => {
+                                  downloadRdpFile(ip, String(comp.hostname || comp.code || ip));
+                                  toast.success(`ดาวน์โหลดไฟล์รีโมต ${ip}.rdp แล้ว`);
+                                }}
+                              >
+                                <Download size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className={'star-pin' + (isCritical ? ' pinned' : '')}
+                                aria-label={
+                                  isCritical
+                                    ? `ยกเลิกปักหมุดเครื่องสำคัญ ${comp.hostname || comp.name}`
+                                    : `ปักหมุดเครื่องสำคัญ ${comp.hostname || comp.name}`
+                                }
+                                title={isCritical ? 'เครื่องสำคัญ (คลิกเพื่อยกเลิก)' : 'ปักหมุดเป็นเครื่องสำคัญ'}
+                                onClick={() =>
+                                  toggleCritical(comp.id, String(comp.hostname || comp.name))
+                                }
+                              >
+                                <Star size={14} fill={isCritical ? 'currentColor' : 'none'} />
+                              </button>
+                            </div>
                           </div>
                           <Link className="monitor-host monitor-card-link" to={'/assets/' + comp.id}>
                             <strong>{comp.hostname || comp.name}</strong>
@@ -803,7 +895,7 @@ export default function Monitor() {
                                   <i key={idx} className={up ? 'up' : 'down'} />
                                 ))}
                               </div>
-                              <span>Uptime {pct}%</span>
+                              <span>พร้อมใช้ {pct}%</span>
                             </div>
                           )}
                         </article>
@@ -815,15 +907,19 @@ export default function Monitor() {
                     <table>
                       <thead>
                         <tr>
-                          <th style={{ width: 42 }}>★</th>
+                          <th style={{ width: 42 }}>
+                            <span className="sr-only">เครื่องสำคัญ</span>
+                            <span aria-hidden="true">★</span>
+                          </th>
                           <th>สถานะ</th>
-                          <th>IP Address</th>
-                          <th>Hostname / ชื่อเครื่อง</th>
+                          <th>ที่อยู่ IP</th>
+                          <th>ชื่อเครื่อง (Hostname)</th>
                           <th>ประเภท</th>
                           <th>แผนก / ผู้ใช้งาน</th>
                           <th>เวลาตอบสนอง</th>
-                          <th>Uptime</th>
+                          <th>ความพร้อมใช้งาน</th>
                           <th>ออนไลน์ล่าสุด</th>
+                          <th>คำสั่งด่วน</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -897,6 +993,35 @@ export default function Monitor() {
                                 )}
                               </td>
                               <td>{formatDate(comp.last_seen_at, true)}</td>
+                              <td>
+                                <div className="actions">
+                                  <button
+                                    type="button"
+                                    className="icon-button"
+                                    aria-label={`คัดลอกที่อยู่ IP ${ip}`}
+                                    title="คัดลอก IP"
+                                    onClick={async () => {
+                                      const ok = await copyText(ip);
+                                      if (ok) toast.success(`คัดลอก IP: ${ip}`);
+                                      else toast.error('คัดลอกไม่สำเร็จ');
+                                    }}
+                                  >
+                                    <Copy size={14} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="icon-button"
+                                    aria-label={`ดาวน์โหลดไฟล์รีโมต ${ip}.rdp`}
+                                    title="รีโมต (.rdp)"
+                                    onClick={() => {
+                                      downloadRdpFile(ip, String(comp.hostname || comp.code || ip));
+                                      toast.success(`ดาวน์โหลดไฟล์รีโมต ${ip}.rdp แล้ว`);
+                                    }}
+                                  >
+                                    <Download size={14} />
+                                  </button>
+                                </div>
+                              </td>
                             </tr>
                           );
                         })}
